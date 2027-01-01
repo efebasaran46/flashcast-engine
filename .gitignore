@@ -1,0 +1,15 @@
+build/
+out/
+*.dll
+*.exe
+*.lib
+*.a
+*.obj
+*.o
+apps/android-receiver/.gradle/
+apps/android-receiver/build/
+apps/android-receiver/app/build/
+apps/android-receiver/local.properties
+*.apk
+__pycache__/
+*.pyc
