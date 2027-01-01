@@ -154,6 +154,7 @@ ZCS_API zcs_result_t ZCS_CALL ZCS_InitDefaultConfig(zcs_config_t* config) {
     config->max_payload_size = ZCS_MAX_UDP_PAYLOAD;
 
     config->enable_discovery = 1;
+    config->enable_audio = 1;
     return ZCS_OK;
 }
 
@@ -313,6 +314,18 @@ ZCS_API zcs_result_t ZCS_CALL ZCS_GetStats(zcs_engine_t engine, zcs_stats_t* sta
     }
     try {
         return engine->core->GetStats(stats);
+    } catch (...) {
+        return ZCS_ERR_UNKNOWN;
+    }
+}
+
+ZCS_API zcs_result_t ZCS_CALL ZCS_GetAudioStats(zcs_engine_t engine,
+                                                zcs_audio_stats_t* stats) {
+    if (engine == nullptr || !engine->core || stats == nullptr) {
+        return ZCS_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return engine->core->GetAudioStats(stats);
     } catch (...) {
         return ZCS_ERR_UNKNOWN;
     }

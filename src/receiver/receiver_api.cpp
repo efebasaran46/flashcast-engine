@@ -64,6 +64,7 @@ ZCR_API zcr_result_t ZCR_CALL ZCR_InitDefaultConfig(zcr_config_t* config) {
     config->enable_discovery = 1;
     config->codec = ZCR_CODEC_AUTO;
     config->vsync = 0; // Sifir gecikme (V-Sync kapali)
+    config->enable_audio = 1;
     std::snprintf(config->name, sizeof(config->name), "ZeroCopyReceiver");
     return ZCR_OK;
 }
@@ -172,6 +173,15 @@ ZCR_API zcr_result_t ZCR_CALL ZCR_GetStats(zcr_receiver_t receiver, zcr_stats_t*
         return ZCR_ERR_INVALID_ARGUMENT;
     }
     receiver->core->GetStats(stats);
+    return ZCR_OK;
+}
+
+ZCR_API zcr_result_t ZCR_CALL ZCR_GetAudioStats(zcr_receiver_t receiver,
+                                                zcr_audio_stats_t* stats) {
+    if (receiver == nullptr || !receiver->core || stats == nullptr) {
+        return ZCR_ERR_INVALID_ARGUMENT;
+    }
+    receiver->core->GetAudioStats(stats);
     return ZCR_OK;
 }
 

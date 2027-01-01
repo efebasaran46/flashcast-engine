@@ -6,6 +6,7 @@
 #include "receiver/ReceiverEngine.h"
 
 #include "network/NetworkUDP.h"
+#include "receiver/AudioPlayerWASAPI.h"
 #include "receiver/D3D11Renderer.h"
 #include "receiver/HardwareDecoder.h"
 
@@ -160,10 +161,29 @@ zcr_result_t ReceiverEngine::Start() {
     stop_requested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
+#if defined(ZCR_HAVE_AUDIO)
+    if (config_.enable_audio != 0) {
+        try {
+            audio_player_ = std::make_unique<AudioPlayerWASAPI>();
+            if (!audio_player_->Start()) {
+                audio_player_.reset();
+            }
+        } catch (...) {
+            audio_player_.reset();
+        }
+    }
+#endif
+
     try {
         worker_ = std::thread(&ReceiverEngine::WorkerLoop, this, static_cast<std::uintptr_t>(sock));
     } catch (...) {
         running_.store(false, std::memory_order_release);
+#if defined(ZCR_HAVE_AUDIO)
+        if (audio_player_) {
+            audio_player_->Stop();
+            audio_player_.reset();
+        }
+#endif
         closesocket(sock);
         zcs::network::WinsockRelease();
         SetError(ZCR_ERR_OUT_OF_MEMORY, "Failed to create receiver worker thread");
@@ -185,6 +205,11 @@ zcr_result_t ReceiverEngine::Stop() {
     if (worker.joinable()) {
         worker.join();
     }
+#if defined(ZCR_HAVE_AUDIO)
+    if (audio_player_) {
+        audio_player_->Stop();
+    }
+#endif
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         stats_.running = 0;
@@ -204,6 +229,27 @@ void ReceiverEngine::GetStats(zcr_stats_t* out_stats) const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     *out_stats = stats_;
     out_stats->struct_size = sizeof(zcr_stats_t);
+}
+
+void ReceiverEngine::GetAudioStats(zcr_audio_stats_t* out_stats) const {
+    if (out_stats == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    *out_stats = zcr_audio_stats_t{};
+    out_stats->struct_size = sizeof(zcr_audio_stats_t);
+    out_stats->enabled = config_.enable_audio != 0 ? 1u : 0u;
+#if defined(ZCR_HAVE_AUDIO)
+    if (audio_player_) {
+        const AudioPlayerStats stats = audio_player_->GetStats();
+        out_stats->running = audio_player_->IsRunning() ? 1u : 0u;
+        out_stats->packets_received = stats.packets_received;
+        out_stats->packets_decoded = stats.packets_decoded;
+        out_stats->samples_played = stats.samples_played;
+        out_stats->packets_dropped = stats.packets_dropped;
+        out_stats->decode_latency_ms = stats.decode_latency_ms;
+    }
+#endif
 }
 
 std::string ReceiverEngine::GetLastError() const {
@@ -431,6 +477,19 @@ void ReceiverEngine::WorkerLoop(std::uintptr_t socket_handle) {
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     ++stats_.packets_received;
+                }
+
+                if ((hdr.flags & zcs::network::kFrameFlagAudio) != 0) {
+#if defined(ZCR_HAVE_AUDIO)
+                    if (hdr.total_packets == 1 && audio_player_) {
+                        audio_player_->QueuePacket(payload, payload_size, hdr.timestamp_us,
+                            (hdr.flags & zcs::network::kFrameFlagAudioAac) != 0);
+                    } else {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        ++stats_.packets_invalid;
+                    }
+#endif
+                    continue;
                 }
 
                 auto& entry = pending[hdr.frame_id];

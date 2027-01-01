@@ -1,5 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ZeroCopyReceiver</string>
-    <string name="hud_waiting">ZeroCopyReceiver :47810 | Yayin bekleniyor...</string>
+    <string name="app_name">FlashCast</string>
+    <string name="status_waiting">Bağlantı Bekleniyor...</string>
+    <string name="status_live">Yayında</string>
+    <string name="welcome_title">FlashCast</string>
+    <string name="welcome_subtitle">Telefonunuz veya TV’niz hazır</string>
+    <string name="local_address">Yerel Wi-Fi adresi</string>
+    <string name="change_port">Port Değiştir</string>
+    <string name="refresh_address">Yenile</string>
+    <string name="stats_fps">FPS</string>
+    <string name="stats_latency">Gecikme</string>
+    <string name="stats_bitrate">Bitrate</string>
+    <string name="stats_audio">Ses Durumu</string>
+    <string name="audio_active">Aktif</string>
+    <string name="audio_waiting">Bekliyor</string>
+    <string name="port_dialog_title">Dinleme portu</string>
+    <string name="port_invalid">Port 1–65535 arasında olmalı.</string>
+    <string name="apply">Uygula</string>
+    <string name="cancel">İptal</string>
 </resources>

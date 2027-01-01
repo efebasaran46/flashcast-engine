@@ -110,10 +110,14 @@ public final class LowLatencyDecoder {
                 ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                 if (inBuf != null) {
                     inBuf.clear();
-                    int toCopy = Math.min(length, inBuf.remaining());
-                    inBuf.put(data, 0, toCopy);
+                    if (length > inBuf.remaining()) {
+                        codec.queueInputBuffer(inIdx, 0, 0, presentationTimeUs, 0);
+                        Log.w(TAG, "Dropping oversized input frame: " + length + " bytes");
+                        return -1;
+                    }
+                    inBuf.put(data, 0, length);
                     int flags = isKeyFrame ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                    codec.queueInputBuffer(inIdx, 0, toCopy, presentationTimeUs, flags);
+                    codec.queueInputBuffer(inIdx, 0, length, presentationTimeUs, flags);
                 }
             }
 

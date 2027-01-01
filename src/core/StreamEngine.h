@@ -36,6 +36,10 @@ namespace zcs::encode {
 class HardwareEncoder;
 }
 
+namespace zcs::audio {
+class AudioCaptureWASAPI;
+}
+
 namespace zcs::core {
 
 class StreamEngine final {
@@ -52,6 +56,7 @@ public:
     zcs_result_t SetTarget(const char* address, uint16_t port);
     zcs_result_t RequestKeyFrame();
     zcs_result_t GetStats(zcs_stats_t* out_stats) const;
+    zcs_result_t GetAudioStats(zcs_audio_stats_t* out_stats) const;
     zcs_result_t GetLastError(char* buffer, uint32_t buffer_size) const;
     zcs_result_t StartDiscovery();
     zcs_result_t StopDiscovery();
@@ -92,6 +97,9 @@ private:
     zcs::network::NetworkUDP network_;
     zcs::network::DiscoveryService discovery_;
     std::shared_ptr<PeerNotify> peer_notify_;
+#if defined(ZCS_HAVE_AUDIO)
+    std::unique_ptr<zcs::audio::AudioCaptureWASAPI> audio_capture_;
+#endif
 
     std::thread thread_;
     std::atomic<bool> stop_requested_{false};

@@ -25,6 +25,8 @@
 
 namespace zcr {
 
+class AudioPlayerWASAPI;
+
 class ReceiverEngine final {
 public:
     ReceiverEngine();
@@ -39,6 +41,7 @@ public:
 
     bool IsRunning() const noexcept;
     void GetStats(zcr_stats_t* out_stats) const;
+    void GetAudioStats(zcr_audio_stats_t* out_stats) const;
     std::string GetLastError() const;
 
 private:
@@ -50,6 +53,9 @@ private:
 
     zcr_config_t config_{};
     bool configured_ = false;
+#if defined(ZCR_HAVE_AUDIO)
+    std::unique_ptr<AudioPlayerWASAPI> audio_player_;
+#endif
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};

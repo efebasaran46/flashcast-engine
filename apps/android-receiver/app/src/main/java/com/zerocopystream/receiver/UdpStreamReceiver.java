@@ -1,5 +1,10 @@
 package com.zerocopystream.receiver;
 
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
 import android.os.Build;
 import android.util.Log;
 import android.view.Surface;
@@ -11,10 +16,16 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * UDP uzerinden ZeroCopyStream paketlerini alir, 24 baytlik PacketHeader ile
@@ -31,6 +42,12 @@ public final class UdpStreamReceiver {
 
     public interface StatsListener {
         void onStats(Stats stats);
+
+        default void onStreamState(boolean streaming) {
+        }
+
+        default void onReceiverError(String message) {
+        }
     }
 
     public static final class Stats {
@@ -43,9 +60,11 @@ public final class UdpStreamReceiver {
         public final long packetsReceived;
         public final long framesDropped;
         public final long discoveryReplies;
+          public final boolean audioActive;
 
         Stats(String codec, int width, int height, double fps, double decodeLatencyMs,
-              double bandwidthMbps, long packetsReceived, long framesDropped, long discoveryReplies) {
+              double bandwidthMbps, long packetsReceived, long framesDropped,
+              long discoveryReplies, boolean audioActive) {
             this.codec = codec;
             this.width = width;
             this.height = height;
@@ -55,6 +74,7 @@ public final class UdpStreamReceiver {
             this.packetsReceived = packetsReceived;
             this.framesDropped = framesDropped;
             this.discoveryReplies = discoveryReplies;
+            this.audioActive = audioActive;
         }
     }
 
@@ -76,16 +96,42 @@ public final class UdpStreamReceiver {
         }
     }
 
+    private static final class VideoFrame {
+        final long frameId;
+        final int flags;
+        final long timestampUs;
+        final byte[] data;
+
+        VideoFrame(long frameId, int flags, long timestampUs, byte[] data) {
+            this.frameId = frameId;
+            this.flags = flags;
+            this.timestampUs = timestampUs;
+            this.data = data;
+        }
+    }
+
     private final int listenPort;
     private final String deviceName;
     private final StatsListener statsListener;
     private final LowLatencyDecoder decoder = new LowLatencyDecoder();
+    private final ArrayBlockingQueue<VideoFrame> videoQueue = new ArrayBlockingQueue<>(3);
+    private final ArrayBlockingQueue<AudioPacket> audioQueue = new ArrayBlockingQueue<>(64);
+    private final AtomicBoolean recoveryRequired = new AtomicBoolean(true);
+    private final AtomicLong packetsReceivedTotal = new AtomicLong();
+    private final AtomicLong framesDroppedTotal = new AtomicLong();
+    private final AtomicLong discoveryRepliesTotal = new AtomicLong();
+    private final AtomicLong bytesReceivedTotal = new AtomicLong();
+    private final AtomicLong lastVideoPacketNs = new AtomicLong();
+    private final AtomicLong lastAudioPacketNs = new AtomicLong();
+    private final AtomicLong audioPacketsPlayed = new AtomicLong();
 
     private final Object decoderLock = new Object();
     private volatile boolean running;
     private volatile Surface targetSurface;
     private Thread workerThread;
-    private DatagramSocket socket;
+    private Thread videoThread;
+    private Thread audioThread;
+    private volatile DatagramSocket socket;
 
     // Surface henuz hazir degilken gelen son gecerli IDR karesi
     private byte[] pendingIdrData;
@@ -93,10 +139,24 @@ public final class UdpStreamReceiver {
     private byte[] pendingIdrCsd0;
     private byte[] pendingIdrCsd1;
     private long pendingIdrPtsUs;
-    private String activeMime;
+    private volatile String activeMime;
     private byte[] lastCsd0;
     private byte[] lastCsd1;
     private volatile boolean waitingForIdr = true;
+    private volatile boolean videoStreaming;
+    private volatile boolean audioActive;
+
+    private static final class AudioPacket {
+        final byte[] data;
+        final long timestampUs;
+        final boolean aacCodec;
+
+        AudioPacket(byte[] data, long timestampUs, boolean aacCodec) {
+            this.data = data;
+            this.timestampUs = timestampUs;
+            this.aacCodec = aacCodec;
+        }
+    }
 
     public UdpStreamReceiver(int listenPort, String deviceName, StatsListener statsListener) {
         this.listenPort = listenPort > 0 ? listenPort : StreamProtocol.DEFAULT_PORT;
@@ -143,8 +203,14 @@ public final class UdpStreamReceiver {
         }
         running = true;
         workerThread = new Thread(this::runLoop, "ZeroCopyUdpReceiver");
-        workerThread.setPriority(Thread.MAX_PRIORITY);
+        workerThread.setPriority(Thread.NORM_PRIORITY + 1);
         workerThread.start();
+        videoThread = new Thread(this::decodeLoop, "ZeroCopyVideoDecoder");
+        videoThread.setPriority(Thread.NORM_PRIORITY + 1);
+        videoThread.start();
+        audioThread = new Thread(this::audioLoop, "ZeroCopyOpusAudio");
+        audioThread.setPriority(Thread.NORM_PRIORITY + 1);
+        audioThread.start();
     }
 
     public synchronized void stop() {
@@ -154,6 +220,7 @@ public final class UdpStreamReceiver {
             socket = null;
         }
         if (workerThread != null) {
+            workerThread.interrupt();
             try {
                 workerThread.join(1000);
             } catch (InterruptedException ignored) {
@@ -161,7 +228,27 @@ public final class UdpStreamReceiver {
             }
             workerThread = null;
         }
-        decoder.release();
+        if (videoThread != null) {
+            videoThread.interrupt();
+            try {
+                videoThread.join(1000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            videoThread = null;
+        }
+        if (audioThread != null) {
+            audioThread.interrupt();
+            try {
+                audioThread.join(1000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            audioThread = null;
+        }
+        videoQueue.clear();
+        audioQueue.clear();
+        setVideoStreaming(false);
     }
 
     private void runLoop() {
@@ -169,28 +256,42 @@ public final class UdpStreamReceiver {
             socket = new DatagramSocket(null);
             socket.setReuseAddress(true);
             socket.setBroadcast(true);
-            socket.setReceiveBufferSize(RECV_BUFFER_BYTES);
+            try {
+                socket.setReceiveBufferSize(RECV_BUFFER_BYTES);
+            } catch (IOException bufferError) {
+                Log.w(TAG, "Could not set 8 MB UDP receive buffer: " + bufferError.getMessage());
+            }
             socket.setSoTimeout(SOCKET_TIMEOUT_MS);
             socket.bind(new InetSocketAddress("0.0.0.0", listenPort));
             Log.i(TAG, "Listening on UDP 0.0.0.0:" + listenPort + " as '" + deviceName + "'");
         } catch (IOException e) {
             Log.e(TAG, "Failed to bind UDP socket on port " + listenPort, e);
             running = false;
+            if (statsListener != null) {
+                statsListener.onReceiverError("UDP " + listenPort + " bind edilemedi: " + e.getMessage());
+            }
             return;
         }
 
         final byte[] recvBuf = new byte[65536];
         final DatagramPacket packet = new DatagramPacket(recvBuf, recvBuf.length);
         final StreamProtocol.PacketHeader hdr = new StreamProtocol.PacketHeader();
-        final Map<Long, PendingFrame> pending = new HashMap<>();
+        final Map<Long, PendingFrame> pending = new LinkedHashMap<>();
         final ByteArrayOutputStream frameOut = new ByteArrayOutputStream(256 * 1024);
 
         final short caps = StreamProtocol.CAP_420 | StreamProtocol.CAP_H264 | StreamProtocol.CAP_HEVC;
         final byte[] discoveryReply = StreamProtocol.buildDiscoveryReply(listenPort, deviceName, caps);
 
-        boolean haveLastFrameId = false;
-        long lastFrameId = 0;
-        long lastPacketNs = 0;
+        packetsReceivedTotal.set(0);
+        framesDroppedTotal.set(0);
+        discoveryRepliesTotal.set(0);
+        bytesReceivedTotal.set(0);
+        audioPacketsPlayed.set(0);
+        lastVideoPacketNs.set(0);
+        lastAudioPacketNs.set(0);
+        recoveryRequired.set(true);
+        videoQueue.clear();
+        audioQueue.clear();
         synchronized (decoderLock) {
             waitingForIdr = true;
             activeMime = null;
@@ -202,16 +303,9 @@ public final class UdpStreamReceiver {
             pendingIdrCsd1 = null;
         }
 
-        long statStartNs = System.nanoTime();
-        long windowBytes = 0;
-        long windowFrames = 0;
-        double decodeMsEma = 0.0;
-        long packetsReceived = 0;
-        long framesDropped = 0;
-        long discoveryReplies = 0;
-
         while (running) {
             try {
+                packet.setLength(recvBuf.length);
                 socket.receive(packet);
             } catch (SocketTimeoutException timeout) {
                 // Zaman asimina ugrayan eksik kareleri temizle
@@ -220,40 +314,16 @@ public final class UdpStreamReceiver {
                 while (it.hasNext()) {
                     if (nowNs - it.next().getValue().firstSeenNs > FRAME_TIMEOUT_NS) {
                         it.remove();
-                        waitingForIdr = true;
-                        framesDropped++;
+                        recoveryRequired.set(true);
+                        framesDroppedTotal.incrementAndGet();
                     }
-                }
-                // 1.5 saniye hic paket gelmediyse decoder'i sifirla (yeni yayin gelince bastan kur)
-                if (lastPacketNs > 0 && nowNs - lastPacketNs > STREAM_IDLE_RESET_NS) {
-                    synchronized (decoderLock) {
-                        if (decoder.isConfigured() || activeMime != null || !waitingForIdr || pendingIdrData != null) {
-                            Log.i(TAG, "Stream idle >1.5s; resetting decoder to wait for IDR");
-                            decoder.release();
-                            pending.clear();
-                            activeMime = null;
-                            lastCsd0 = null;
-                            lastCsd1 = null;
-                            pendingIdrData = null;
-                            pendingIdrMime = null;
-                            pendingIdrCsd0 = null;
-                            pendingIdrCsd1 = null;
-                            haveLastFrameId = false;
-                            waitingForIdr = true;
-                        }
-                    }
-                    lastPacketNs = 0;
-                }
-                statStartNs = maybeEmitStats(statStartNs, windowFrames, windowBytes,
-                        decodeMsEma, activeMime, packetsReceived, framesDropped, discoveryReplies);
-                if (nowNs - statStartNs < 50_000_000L) {
-                    windowFrames = 0;
-                    windowBytes = 0;
                 }
                 continue;
             } catch (IOException e) {
                 if (running) {
                     Log.w(TAG, "UDP receive error: " + e.getMessage());
+                    running = false;
+                    reportReceiverError("UDP alımı durdu: " + e.getMessage());
                 }
                 break;
             }
@@ -262,7 +332,7 @@ public final class UdpStreamReceiver {
             if (length < 4) {
                 continue;
             }
-            windowBytes += length;
+            bytesReceivedTotal.addAndGet(length);
             int magic = StreamProtocol.readMagicLe(recvBuf, length);
 
             // 1) Discovery istegi (76 bayt) -> otomatik yanit
@@ -274,7 +344,7 @@ public final class UdpStreamReceiver {
                         DatagramPacket reply = new DatagramPacket(
                                 discoveryReply, discoveryReply.length, sender, senderPort);
                         socket.send(reply);
-                        discoveryReplies++;
+                        discoveryRepliesTotal.incrementAndGet();
                     } catch (IOException e) {
                         Log.w(TAG, "Discovery reply failed: " + e.getMessage());
                     }
@@ -290,11 +360,34 @@ public final class UdpStreamReceiver {
             if (payloadLen <= 0 || payloadLen > StreamProtocol.MAX_UDP_PAYLOAD) {
                 continue;
             }
-            packetsReceived++;
+            packetsReceivedTotal.incrementAndGet();
             long nowNs = System.nanoTime();
-            lastPacketNs = nowNs;
+            if ((hdr.flags & StreamProtocol.FLAG_AUDIO) != 0) {
+                lastAudioPacketNs.set(nowNs);
+                if (hdr.totalPackets == 1) {
+                    byte[] audioData = Arrays.copyOfRange(recvBuf,
+                            StreamProtocol.PACKET_HEADER_SIZE, length);
+                        AudioPacket audio = new AudioPacket(audioData, hdr.timestampUs,
+                            (hdr.flags & StreamProtocol.FLAG_AUDIO_AAC) != 0);
+                        if (!audioQueue.offer(audio)) {
+                        audioQueue.poll();
+                        audioQueue.offer(audio);
+                    }
+                }
+                continue;
+            }
+            lastVideoPacketNs.set(nowNs);
             PendingFrame entry = pending.get(hdr.frameId);
             if (entry == null) {
+                if (pending.size() >= 8) {
+                    Iterator<Map.Entry<Long, PendingFrame>> stale = pending.entrySet().iterator();
+                    if (stale.hasNext()) {
+                        stale.next();
+                        stale.remove();
+                        recoveryRequired.set(true);
+                        framesDroppedTotal.incrementAndGet();
+                    }
+                }
                 entry = new PendingFrame(hdr.totalPackets, hdr.flags, hdr.timestampUs, nowNs);
                 pending.put(hdr.frameId, entry);
             } else if (entry.totalPackets != hdr.totalPackets) {
@@ -311,141 +404,302 @@ public final class UdpStreamReceiver {
 
             if (entry.receivedPackets == entry.totalPackets) {
                 pending.remove(hdr.frameId);
-
-                // Daha eski yarim kalan kareleri temizle -> paket kaybi varsa IDR bekle
-                Iterator<Map.Entry<Long, PendingFrame>> it = pending.entrySet().iterator();
-                while (it.hasNext()) {
-                    long otherId = it.next().getKey();
-                    int diff = (int) (otherId - hdr.frameId);
-                    if (diff < 0) {
-                        it.remove();
-                        waitingForIdr = true;
-                        framesDropped++;
-                    }
-                }
-
-                if (haveLastFrameId && hdr.frameId != ((lastFrameId + 1L) & 0xFFFFFFFFL)) {
-                    waitingForIdr = true;
-                    framesDropped++;
-                }
-                lastFrameId = hdr.frameId;
-                haveLastFrameId = true;
-
                 frameOut.reset();
                 for (int i = 0; i < entry.totalPackets; i++) {
                     frameOut.write(entry.parts[i], 0, entry.parts[i].length);
                 }
                 byte[] frameData = frameOut.toByteArray();
-                int frameLen = frameData.length;
-
-                String detected = StreamProtocol.detectMimeFromAnnexB(frameData, frameLen);
-                synchronized (decoderLock) {
-                    String candidateMime = detected != null ? detected : activeMime;
-
-                    boolean isKey = (entry.flags & (StreamProtocol.FLAG_KEYFRAME | StreamProtocol.FLAG_IDR)) != 0
-                            || StreamProtocol.containsIdrNal(frameData, frameLen, candidateMime);
-
-                    // Tembel (lazy) baslatma & codec/cozunurluk degisimi:
-                    // SPS+PPS (HEVC: VPS+SPS+PPS) iceren ilk gecerli IDR gelince MediaCodec'i sifirdan kur.
-                    Surface surface = targetSurface;
-                    if (isKey && candidateMime != null) {
-                        byte[][] csd = StreamProtocol.extractCsdBuffers(frameData, frameLen, candidateMime);
-                        if (csd != null) {
-                            // Surface henuz hazir degilse son IDR karesini bellekte sakla!
-                            if (surface == null || !surface.isValid()) {
-                                pendingIdrData = Arrays.copyOf(frameData, frameLen);
-                                pendingIdrMime = candidateMime;
-                                pendingIdrCsd0 = csd[0];
-                                pendingIdrCsd1 = csd[1];
-                                pendingIdrPtsUs = entry.timestampUs;
-                                continue;
-                            }
-
-                            boolean mimeChanged = !candidateMime.equals(activeMime);
-                            boolean csdChanged = !Arrays.equals(csd[0], lastCsd0)
-                                    || !Arrays.equals(csd[1], lastCsd1);
-                            if (!decoder.isConfigured() || mimeChanged || csdChanged) {
-                                activeMime = candidateMime;
-                                lastCsd0 = csd[0];
-                                lastCsd1 = csd[1];
-                                pendingIdrData = null;
-                                if (!decoder.configure(activeMime, surface, 1920, 1080, lastCsd0, lastCsd1)) {
-                                    waitingForIdr = true;
-                                    continue;
-                                }
-                                waitingForIdr = false;
-                            }
-                        }
-                    }
-
-                    if (waitingForIdr) {
-                        if (!isKey || !decoder.isConfigured()) {
-                            framesDropped++;
-                            continue;
-                        }
-                        waitingForIdr = false;
-                        decoder.flush();
-                    }
-
-                    if (surface == null || !surface.isValid() || !decoder.isConfigured()) {
-                        continue;
-                    }
-
-                    long t0 = System.nanoTime();
-                    int rendered = decoder.decodeFrame(frameData, frameLen, entry.timestampUs, isKey);
-                    if (rendered < 0) {
-                        waitingForIdr = true;
-                        lastCsd0 = null;
-                        lastCsd1 = null;
-                        decoder.release();
-                    } else if (rendered > 0) {
-                        double ms = (System.nanoTime() - t0) / 1_000_000.0;
-                        decodeMsEma = decodeMsEma <= 0.0 ? ms : (decodeMsEma * 0.8 + ms * 0.2);
-                        windowFrames += rendered;
-                    }
-                }
-            }
-
-            long elapsedNs = System.nanoTime() - statStartNs;
-            if (elapsedNs >= 500_000_000L) {
-                emitStats(elapsedNs, windowFrames, windowBytes,
-                        decodeMsEma, activeMime, packetsReceived, framesDropped, discoveryReplies);
-                statStartNs = System.nanoTime();
-                windowFrames = 0;
-                windowBytes = 0;
+                enqueueVideoFrame(new VideoFrame(hdr.frameId, entry.flags, entry.timestampUs, frameData));
             }
         }
 
-        decoder.release();
         if (socket != null) {
             socket.close();
             socket = null;
         }
     }
 
-    private long maybeEmitStats(long statStartNs, long windowFrames, long windowBytes,
-                                double decodeMsEma, String activeMime,
-                                long packetsReceived, long framesDropped, long discoveryReplies) {
-        long elapsedNs = System.nanoTime() - statStartNs;
-        if (elapsedNs >= 500_000_000L) {
-            emitStats(elapsedNs, windowFrames, windowBytes,
-                    decodeMsEma, activeMime, packetsReceived, framesDropped, discoveryReplies);
-            return System.nanoTime();
+    private void audioLoop() {
+        MediaCodec codec = null;
+        AudioTrack track = null;
+        String activeAudioMime = null;
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        try {
+            int minBuffer = AudioTrack.getMinBufferSize(48000,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            AudioTrack.Builder builder = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(48000)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuffer * 2, 3840));
+            if (Build.VERSION.SDK_INT >= 26) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            }
+            track = builder.build();
+            track.play();
+
+            while (running || !audioQueue.isEmpty()) {
+                AudioPacket audio = audioQueue.poll();
+                if (audio == null) {
+                    long lastAudioNs = lastAudioPacketNs.get();
+                    if (lastAudioNs == 0 || System.nanoTime() - lastAudioNs > 1_000_000_000L) {
+                        audioActive = false;
+                    }
+                    try {
+                        Thread.sleep(2);
+                    } catch (InterruptedException interrupted) {
+                        if (!running) break;
+                    }
+                    continue;
+                }
+                String packetMime = audio.aacCodec ? "audio/mp4a-latm" : "audio/opus";
+                if (!packetMime.equals(activeAudioMime)) {
+                    if (codec != null) {
+                        try {
+                            codec.stop();
+                        } catch (IllegalStateException ignored) {
+                        }
+                        codec.release();
+                    }
+                    codec = MediaCodec.createDecoderByType(packetMime);
+                    MediaFormat format = MediaFormat.createAudioFormat(packetMime, 48000, 2);
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096);
+                    if (audio.aacCodec) {
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(createAacAudioSpecificConfig()));
+                    } else {
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(createOpusHead()));
+                        format.setByteBuffer("csd-1", createOpusLongCsd(0L));
+                        format.setByteBuffer("csd-2", createOpusLongCsd(80_000_000L));
+                    }
+                    codec.configure(format, null, null, 0);
+                    codec.start();
+                    activeAudioMime = packetMime;
+                }
+                int inputIndex = codec.dequeueInputBuffer(0);
+                if (inputIndex >= 0) {
+                    ByteBuffer input = codec.getInputBuffer(inputIndex);
+                    if (input != null && input.remaining() >= audio.data.length) {
+                        input.clear();
+                        input.put(audio.data);
+                        codec.queueInputBuffer(inputIndex, 0, audio.data.length,
+                                audio.timestampUs, 0);
+                    } else {
+                        codec.queueInputBuffer(inputIndex, 0, 0, audio.timestampUs, 0);
+                    }
+                } else {
+                    audioQueue.offer(audio);
+                }
+
+                int outputIndex;
+                while ((outputIndex = codec.dequeueOutputBuffer(info, 0)) >= 0) {
+                    ByteBuffer output = codec.getOutputBuffer(outputIndex);
+                    if (output != null && info.size > 0) {
+                        output.position(info.offset);
+                        output.limit(info.offset + info.size);
+                        if (track.write(output, info.size, AudioTrack.WRITE_BLOCKING) > 0) {
+                            audioPacketsPlayed.incrementAndGet();
+                            audioActive = true;
+                        }
+                    }
+                    codec.releaseOutputBuffer(outputIndex, false);
+                }
+            }
+        } catch (Exception e) {
+            if (running) {
+                Log.w(TAG, "Opus audio playback unavailable; video remains active: " + e.getMessage());
+            }
+        } finally {
+            if (track != null) {
+                try {
+                    track.pause();
+                    track.flush();
+                } catch (IllegalStateException ignored) {
+                }
+                track.release();
+            }
+            if (codec != null) {
+                try {
+                    codec.stop();
+                } catch (IllegalStateException ignored) {
+                }
+                codec.release();
+            }
         }
-        return statStartNs;
     }
 
-    private void emitStats(long elapsedNs, long windowFrames, long windowBytes,
-                           double decodeMsEma, String activeMime,
-                           long packetsReceived, long framesDropped, long discoveryReplies) {
-        if (statsListener == null || elapsedNs <= 0) {
+    private void enqueueVideoFrame(VideoFrame frame) {
+        if (videoQueue.offer(frame)) {
             return;
         }
-        double sec = elapsedNs / 1_000_000_000.0;
-        double fps = windowFrames / sec;
-        double mbps = (windowBytes * 8.0) / (sec * 1_000_000.0);
-        String codecLabel = StreamProtocol.MIME_HEVC.equals(activeMime) ? "HEVC"
-                : StreamProtocol.MIME_H264.equals(activeMime) ? "H.264" : "...";
+        videoQueue.poll();
+        framesDroppedTotal.incrementAndGet();
+        recoveryRequired.set(true);
+        if (!videoQueue.offer(frame)) {
+            framesDroppedTotal.incrementAndGet();
+        }
+    }
+
+    private void setVideoStreaming(boolean streaming) {
+        if (videoStreaming == streaming) {
+            return;
+        }
+        videoStreaming = streaming;
+        if (statsListener != null) {
+            statsListener.onStreamState(streaming);
+        }
+    }
+
+    private void decodeLoop() {
+        boolean haveLastFrameId = false;
+        long lastFrameId = 0;
+        long statStartNs = System.nanoTime();
+        long previousBytes = bytesReceivedTotal.get();
+        long windowFrames = 0;
+        double decodeMsEma = 0.0;
+
+        while (running || !videoQueue.isEmpty()) {
+            VideoFrame frame;
+            try {
+                frame = videoQueue.poll(100, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                if (!running) break;
+                continue;
+            }
+            long nowNs = System.nanoTime();
+            if (frame == null) {
+                long lastVideoNs = lastVideoPacketNs.get();
+                if (lastVideoNs > 0 && nowNs - lastVideoNs > STREAM_IDLE_RESET_NS &&
+                        lastVideoPacketNs.compareAndSet(lastVideoNs, 0)) {
+                    synchronized (decoderLock) {
+                        decoder.release();
+                        activeMime = null;
+                        lastCsd0 = null;
+                        lastCsd1 = null;
+                        pendingIdrData = null;
+                        pendingIdrMime = null;
+                        pendingIdrCsd0 = null;
+                        pendingIdrCsd1 = null;
+                        waitingForIdr = true;
+                    }
+                    haveLastFrameId = false;
+                    setVideoStreaming(false);
+                    Log.i(TAG, "Video idle; decoder reset and waiting for IDR");
+                }
+                long elapsed = nowNs - statStartNs;
+                if (elapsed >= 500_000_000L) {
+                    previousBytes = emitStats(elapsed, windowFrames, decodeMsEma, previousBytes);
+                    statStartNs = nowNs;
+                    windowFrames = 0;
+                }
+                continue;
+            }
+
+            if (recoveryRequired.getAndSet(false)) {
+                waitingForIdr = true;
+            }
+            if (haveLastFrameId && frame.frameId != ((lastFrameId + 1L) & 0xFFFFFFFFL)) {
+                waitingForIdr = true;
+                framesDroppedTotal.incrementAndGet();
+            }
+            lastFrameId = frame.frameId;
+            haveLastFrameId = true;
+
+            int frameLen = frame.data.length;
+            String detected = StreamProtocol.detectMimeFromAnnexB(frame.data, frameLen);
+            synchronized (decoderLock) {
+                String candidateMime = detected != null ? detected : activeMime;
+                boolean isKey = (frame.flags & (StreamProtocol.FLAG_KEYFRAME | StreamProtocol.FLAG_IDR)) != 0
+                        || StreamProtocol.containsIdrNal(frame.data, frameLen, candidateMime);
+                Surface surface = targetSurface;
+
+                if (isKey && candidateMime != null) {
+                    byte[][] csd = StreamProtocol.extractCsdBuffers(frame.data, frameLen, candidateMime);
+                    if (csd != null) {
+                        if (surface == null || !surface.isValid()) {
+                            pendingIdrData = Arrays.copyOf(frame.data, frameLen);
+                            pendingIdrMime = candidateMime;
+                            pendingIdrCsd0 = csd[0];
+                            pendingIdrCsd1 = csd[1];
+                            pendingIdrPtsUs = frame.timestampUs;
+                            continue;
+                        }
+                        boolean mimeChanged = !candidateMime.equals(activeMime);
+                        boolean csdChanged = !Arrays.equals(csd[0], lastCsd0)
+                                || !Arrays.equals(csd[1], lastCsd1);
+                        if (!decoder.isConfigured() || mimeChanged || csdChanged) {
+                            activeMime = candidateMime;
+                            lastCsd0 = csd[0];
+                            lastCsd1 = csd[1];
+                            pendingIdrData = null;
+                            if (!decoder.configure(activeMime, surface, 1920, 1080, lastCsd0, lastCsd1)) {
+                                waitingForIdr = true;
+                                continue;
+                            }
+                            waitingForIdr = false;
+                        }
+                    }
+                }
+
+                if (waitingForIdr) {
+                    if (!isKey || !decoder.isConfigured()) {
+                        framesDroppedTotal.incrementAndGet();
+                        continue;
+                    }
+                    waitingForIdr = false;
+                    decoder.flush();
+                }
+                if (surface == null || !surface.isValid() || !decoder.isConfigured()) {
+                    continue;
+                }
+
+                long decodeStartNs = System.nanoTime();
+                int rendered = decoder.decodeFrame(frame.data, frameLen, frame.timestampUs, isKey);
+                if (rendered < 0) {
+                    waitingForIdr = true;
+                    lastCsd0 = null;
+                    lastCsd1 = null;
+                    decoder.release();
+                    framesDroppedTotal.incrementAndGet();
+                } else if (rendered > 0) {
+                    double decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000.0;
+                    decodeMsEma = decodeMsEma <= 0.0 ? decodeMs : decodeMsEma * 0.8 + decodeMs * 0.2;
+                    windowFrames += rendered;
+                    setVideoStreaming(true);
+                }
+            }
+
+            long elapsed = System.nanoTime() - statStartNs;
+            if (elapsed >= 500_000_000L) {
+                previousBytes = emitStats(elapsed, windowFrames, decodeMsEma, previousBytes);
+                statStartNs = System.nanoTime();
+                windowFrames = 0;
+            }
+        }
+
+        synchronized (decoderLock) {
+            decoder.release();
+        }
+        setVideoStreaming(false);
+    }
+
+    private long emitStats(long elapsedNs, long windowFrames, double decodeMsEma, long previousBytes) {
+        if (statsListener == null || elapsedNs <= 0) {
+            return previousBytes;
+        }
+        long totalBytes = bytesReceivedTotal.get();
+        long deltaBytes = totalBytes >= previousBytes ? totalBytes - previousBytes : 0;
+        double seconds = elapsedNs / 1_000_000_000.0;
+        double fps = windowFrames / seconds;
+        double mbps = deltaBytes * 8.0 / (seconds * 1_000_000.0);
+        String mime = activeMime;
+        String codecLabel = StreamProtocol.MIME_HEVC.equals(mime) ? "HEVC"
+                : StreamProtocol.MIME_H264.equals(mime) ? "H.264" : "...";
         statsListener.onStats(new Stats(
                 codecLabel,
                 decoder.getWidth(),
@@ -453,9 +707,37 @@ public final class UdpStreamReceiver {
                 fps,
                 decodeMsEma,
                 mbps,
-                packetsReceived,
-                framesDropped,
-                discoveryReplies
+                packetsReceivedTotal.get(),
+                framesDroppedTotal.get(),
+                discoveryRepliesTotal.get(),
+                audioActive
         ));
+        return totalBytes;
     }
+
+    private void reportReceiverError(String message) {
+        if (statsListener != null) {
+            statsListener.onReceiverError(message);
+        }
+    }
+
+    private static byte[] createOpusHead() {
+        return new byte[] {
+                'O', 'p', 'u', 's', 'H', 'e', 'a', 'd',
+                1, 2, 0, 0, (byte) 0x80, (byte) 0xBB, 0, 0,
+                0, 0, 0
+        };
+    }
+
+    private static byte[] createAacAudioSpecificConfig() {
+        return new byte[] {0x11, (byte) 0x90};
+    }
+
+    private static ByteBuffer createOpusLongCsd(long value) {
+        ByteBuffer buffer = ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putLong(value);
+        buffer.flip();
+        return buffer;
+    }
+
 }

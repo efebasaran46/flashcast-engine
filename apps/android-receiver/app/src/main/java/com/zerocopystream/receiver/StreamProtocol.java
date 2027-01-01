@@ -23,6 +23,8 @@ public final class StreamProtocol {
     public static final int PACKET_HEADER_SIZE = 24;
     public static final int FLAG_KEYFRAME = 0x0001;
     public static final int FLAG_IDR = 0x0002;
+    public static final int FLAG_AUDIO = 0x0004;
+    public static final int FLAG_AUDIO_AAC = 0x0008;
 
     public static final int DISCOVERY_MAGIC = 0x5A435332;
     public static final int DISCOVERY_MSG_SIZE = 76;

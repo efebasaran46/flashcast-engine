@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Android TV uyumlulugu: dokunmatik ekran zorunlu degil -->
@@ -16,6 +17,8 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_flashcast"
+        android:roundIcon="@drawable/ic_flashcast"
         android:banner="@drawable/tv_banner"
         android:hardwareAccelerated="true"
         android:label="@string/app_name"

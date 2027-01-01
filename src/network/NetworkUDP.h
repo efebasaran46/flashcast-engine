@@ -31,6 +31,8 @@ namespace zcs::network {
 constexpr uint32_t kPacketMagic = 0x5A435331u;
 constexpr uint32_t kFrameFlagKeyframe = 0x0001u;
 constexpr uint32_t kFrameFlagIdr = 0x0002u;
+constexpr uint32_t kFrameFlagAudio = 0x0004u;
+constexpr uint32_t kFrameFlagAudioAac = 0x0008u;
 
 // MTU dostu ust sinir (baslik + veri <= 1424 bayt).
 constexpr uint32_t kMaxUdpPayload = 1400u;

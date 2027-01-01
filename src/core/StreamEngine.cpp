@@ -10,6 +10,9 @@
 #if defined(ZCS_HAVE_FFMPEG)
 #include "encoder/HardwareEncoder.h"
 #endif
+#if defined(ZCS_HAVE_AUDIO)
+#include "audio/AudioCaptureWASAPI.h"
+#endif
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -72,6 +75,9 @@ struct DiscoveryErrorNotify {
 
 StreamEngine::StreamEngine(const zcs_config_t& config, const zcs_callbacks_t& callbacks)
     : callbacks_(callbacks), created_at_(std::chrono::steady_clock::now()), config_(config) {
+#if defined(ZCS_HAVE_AUDIO)
+    audio_capture_ = std::make_unique<zcs::audio::AudioCaptureWASAPI>();
+#endif
     config_.target_address[ZCS_MAX_ADDRESS_LENGTH - 1] = '\0';
     if (config_.max_payload_size == 0 || config_.max_payload_size > ZCS_MAX_UDP_PAYLOAD) {
         config_.max_payload_size = ZCS_MAX_UDP_PAYLOAD;
@@ -177,6 +183,30 @@ zcs_stats_t StreamEngine::SnapshotStats() const {
     stats.encode_latency_ms = encode_latency_ms_.load(std::memory_order_relaxed);
     stats.send_bandwidth_mbps = send_bandwidth_mbps_.load(std::memory_order_relaxed);
     return stats;
+}
+
+zcs_result_t StreamEngine::GetAudioStats(zcs_audio_stats_t* out_stats) const {
+    if (out_stats == nullptr) {
+        return ZCS_ERR_INVALID_ARGUMENT;
+    }
+    *out_stats = zcs_audio_stats_t{};
+    out_stats->struct_size = static_cast<uint32_t>(sizeof(zcs_audio_stats_t));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out_stats->enabled = config_.enable_audio != 0 ? 1u : 0u;
+    }
+#if defined(ZCS_HAVE_AUDIO)
+    if (audio_capture_) {
+        const zcs::audio::AudioCaptureStats stats = audio_capture_->GetStats();
+        out_stats->running = audio_capture_->IsRunning() ? 1u : 0u;
+        out_stats->frames_encoded = stats.frames_encoded;
+        out_stats->packets_sent = stats.packets_sent;
+        out_stats->bytes_sent = stats.bytes_sent;
+        out_stats->frames_dropped = stats.frames_dropped;
+        out_stats->encode_latency_ms = stats.encode_latency_ms;
+    }
+#endif
+    return ZCS_OK;
 }
 
 // ===========================================================================
@@ -350,6 +380,14 @@ zcs_result_t StreamEngine::StartStream() {
         EmitState(ZCS_STATE_READY);
         return Fail(ZCS_ERR_UNKNOWN, "StartStream: failed to create stream thread");
     }
+#if defined(ZCS_HAVE_AUDIO)
+    if (cfg.enable_audio != 0 && audio_capture_ &&
+        !audio_capture_->Start(&network_, [this](const std::string& message) {
+            EmitLog(ZCS_LOG_INFO, message);
+        })) {
+        EmitLog(ZCS_LOG_WARN, "Audio capture thread could not start; video stream remains active");
+    }
+#endif
     return ZCS_OK;
 #endif
 }
@@ -385,6 +423,11 @@ zcs_result_t StreamEngine::StopStream() {
         }
 #endif
     }
+#if defined(ZCS_HAVE_AUDIO)
+    if (audio_capture_) {
+        audio_capture_->Stop();
+    }
+#endif
     network_.Shutdown();
     capture_.reset();
 

@@ -92,7 +92,8 @@ typedef struct zcr_config {
     zcr_codec_t codec;                       /* AUTO / H264 / HEVC */
     uint32_t    vsync;                       /* 0: V-Sync kapali (0 gecikme), 1: acik */
     char        name[ZCR_MAX_PEER_NAME];     /* Kesif yanitinda gorunecek cihaz adi */
-    uint32_t    reserved[8];                 /* Ilerideki alanlar icin; sifir olmali */
+    uint32_t    enable_audio;                /* 1: gelen Opus sesini cal */
+    uint32_t    reserved[7];                 /* Ilerideki alanlar icin; sifir olmali */
 } zcr_config_t;
 
 typedef struct zcr_stats {
@@ -118,6 +119,19 @@ typedef struct zcr_stats {
     double   decode_latency_ms;
     double   recv_bandwidth_mbps;
 } zcr_stats_t;
+
+/* Ses sayaclari; mevcut zcr_stats_t boyutu ve ABI'si degismez. */
+typedef struct zcr_audio_stats {
+  uint32_t struct_size;
+  uint32_t enabled;
+  uint32_t running;
+  uint32_t reserved;
+  uint64_t packets_received;
+  uint64_t packets_decoded;
+  uint64_t samples_played;
+  uint64_t packets_dropped;
+  double decode_latency_ms;
+} zcr_audio_stats_t;
 
 /* ===========================================================================
  * 5. C-ABI fonksiyonlari
@@ -148,6 +162,8 @@ ZCR_API zcr_result_t ZCR_CALL ZCR_Start(zcr_receiver_t receiver);
 ZCR_API zcr_result_t ZCR_CALL ZCR_Stop(zcr_receiver_t receiver);
 ZCR_API zcr_result_t ZCR_CALL ZCR_GetStats(zcr_receiver_t receiver,
                                            zcr_stats_t* stats);
+ZCR_API zcr_result_t ZCR_CALL ZCR_GetAudioStats(zcr_receiver_t receiver,
+                                                zcr_audio_stats_t* stats);
 ZCR_API zcr_result_t ZCR_CALL ZCR_GetLastError(zcr_receiver_t receiver,
                                                char* buffer,
                                                uint32_t buffer_size);

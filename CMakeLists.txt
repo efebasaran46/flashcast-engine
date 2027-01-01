@@ -22,6 +22,7 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 
 option(ZCS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(ZCS_ENABLE_ENCODER "Link the FFmpeg-based hardware encoder module (when available)" ON)
+option(ZCS_ENABLE_AUDIO "Build optional WASAPI loopback + Opus audio modules (when available)" ON)
 
 # ---------------------------------------------------------------------------
 # Module ("puzzle piece") source lists
@@ -42,6 +43,16 @@ set(ZCS_CAPTURE_SOURCES
 set(ZCS_ENCODER_SOURCES
     src/encoder/HardwareEncoder.h
     src/encoder/HardwareEncoder.cpp
+)
+
+set(ZCS_AUDIO_SOURCES
+    src/audio/AudioCaptureWASAPI.h
+    src/audio/AudioCaptureWASAPI.cpp
+)
+
+set(ZCR_AUDIO_SOURCES
+    src/receiver/AudioPlayerWASAPI.h
+    src/receiver/AudioPlayerWASAPI.cpp
 )
 
 set(ZCS_NETWORK_SOURCES
@@ -88,6 +99,11 @@ if(ZCS_ENABLE_ENCODER)
         HINTS ${ZCS_FFMPEG_ROOT}
         PATH_SUFFIXES lib
     )
+    find_library(ZCS_SWRESAMPLE_LIBRARY
+        NAMES swresample
+        HINTS ${ZCS_FFMPEG_ROOT}
+        PATH_SUFFIXES lib
+    )
 
     if(ZCS_FFMPEG_INCLUDE_DIR AND ZCS_AVCODEC_LIBRARY AND ZCS_AVUTIL_LIBRARY)
         add_library(zcs_ffmpeg INTERFACE)
@@ -108,6 +124,9 @@ set(ZCS_LIBRARY_SOURCES
 )
 if(TARGET zcs_ffmpeg)
     list(APPEND ZCS_LIBRARY_SOURCES ${ZCS_ENCODER_SOURCES})
+    if(ZCS_ENABLE_AUDIO AND ZCS_SWRESAMPLE_LIBRARY)
+        list(APPEND ZCS_LIBRARY_SOURCES ${ZCS_AUDIO_SOURCES})
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -150,6 +169,13 @@ target_link_libraries(ZeroCopyStream PRIVATE d3d11 dxgi ws2_32)
 if(TARGET zcs_ffmpeg)
     target_compile_definitions(ZeroCopyStream PRIVATE ZCS_HAVE_FFMPEG=1)
     target_link_libraries(ZeroCopyStream PRIVATE zcs_ffmpeg)
+endif()
+if(TARGET zcs_ffmpeg AND ZCS_ENABLE_AUDIO AND ZCS_SWRESAMPLE_LIBRARY)
+    target_compile_definitions(ZeroCopyStream PRIVATE ZCS_HAVE_AUDIO=1)
+    target_link_libraries(ZeroCopyStream PRIVATE ${ZCS_SWRESAMPLE_LIBRARY} ole32 uuid avrt)
+    message(STATUS "WASAPI/Opus sender module enabled")
+else()
+    message(STATUS "WASAPI/Opus sender module disabled (requires ZCS_ENABLE_AUDIO, FFmpeg and swresample)")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -226,6 +252,9 @@ add_library(ZeroCopyReceiver SHARED
     ${ZCR_RECEIVER_SOURCES}
     ${ZCS_NETWORK_SOURCES}
 )
+if(TARGET zcs_ffmpeg AND ZCS_ENABLE_AUDIO AND ZCS_SWRESAMPLE_LIBRARY)
+    target_sources(ZeroCopyReceiver PRIVATE ${ZCR_AUDIO_SOURCES})
+endif()
 add_library(zcs::ZeroCopyReceiver ALIAS ZeroCopyReceiver)
 
 set_target_properties(ZeroCopyReceiver PROPERTIES
@@ -263,6 +292,13 @@ if(TARGET zcs_ffmpeg)
         target_link_libraries(ZeroCopyReceiver PRIVATE ${ZCS_SWSCALE_LIBRARY})
     endif()
 endif()
+if(TARGET zcs_ffmpeg AND ZCS_ENABLE_AUDIO AND ZCS_SWRESAMPLE_LIBRARY)
+    target_compile_definitions(ZeroCopyReceiver PRIVATE ZCR_HAVE_AUDIO=1)
+    target_link_libraries(ZeroCopyReceiver PRIVATE ${ZCS_SWRESAMPLE_LIBRARY} ole32 uuid avrt)
+    message(STATUS "WASAPI/Opus receiver module enabled")
+else()
+    message(STATUS "WASAPI/Opus receiver module disabled (requires ZCS_ENABLE_AUDIO, FFmpeg and swresample)")
+endif()
 
 if(MSVC)
     target_compile_options(ZeroCopyReceiver PRIVATE
@@ -289,10 +325,42 @@ if(TARGET zcs_ffmpeg AND ZCS_FFMPEG_ROOT AND EXISTS "${ZCS_FFMPEG_ROOT}/bin")
 endif()
 
 # ---------------------------------------------------------------------------
+# Standalone Win32 desktop host (uses only the public sender C-ABI).
+# ---------------------------------------------------------------------------
+add_executable(FlashCastHost WIN32
+    apps/host-gui/FlashCastHost.cpp
+)
+target_include_directories(FlashCastHost PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(FlashCastHost PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+)
+target_link_libraries(FlashCastHost PRIVATE
+    ZeroCopyStream
+    comctl32
+    shell32
+    user32
+    gdi32
+)
+set_target_properties(FlashCastHost PROPERTIES
+    OUTPUT_NAME "FlashCastHost"
+    PREFIX ""
+)
+if(MSVC)
+    target_compile_options(FlashCastHost PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
+else()
+    target_compile_options(FlashCastHost PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+endif()
+
+# ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
-install(TARGETS ZeroCopyStream ZeroCopyReceiver
+install(TARGETS ZeroCopyStream ZeroCopyReceiver FlashCastHost
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

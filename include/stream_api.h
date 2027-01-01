@@ -160,7 +160,8 @@ typedef struct zcs_config {
     uint32_t                max_payload_size; /* UDP paket govdesi; 0 -> 1400, ust sinir 1400 */
 
     uint32_t                enable_discovery; /* 1: UDP broadcast/mDNS kesif acik */
-    uint32_t                reserved[8];      /* Ilerideki alanlar icin; sifir olmali */
+    uint32_t                enable_audio;     /* 1: WASAPI loopback + Opus (FFmpeg/libopus varsa) */
+    uint32_t                reserved[7];      /* Ilerideki alanlar icin; sifir olmali */
 } zcs_config_t;
 
 /* Monitor bilgisi (ZCS_EnumerateMonitors ciktisi). */
@@ -211,6 +212,19 @@ typedef struct zcs_stats {
     double   encode_latency_ms;     /* Ortalama encode suresi */
     double   send_bandwidth_mbps;   /* Ortalama gonderim hizi */
 } zcs_stats_t;
+
+/* Ses sayaclari; mevcut zcs_stats_t boyutu ve ABI'si degismez. */
+typedef struct zcs_audio_stats {
+  uint32_t struct_size;
+  uint32_t enabled;
+  uint32_t running;
+  uint32_t reserved;
+  uint64_t frames_encoded;
+  uint64_t packets_sent;
+  uint64_t bytes_sent;
+  uint64_t frames_dropped;
+  double encode_latency_ms;
+} zcs_audio_stats_t;
 
 /* ===========================================================================
  * 5. Callback'ler
@@ -356,6 +370,10 @@ ZCS_API zcs_result_t ZCS_CALL ZCS_RequestKeyFrame(zcs_engine_t engine);
  */
 ZCS_API zcs_result_t ZCS_CALL ZCS_GetStats(zcs_engine_t engine,
                                            zcs_stats_t* stats);
+
+/* Opsiyonel ses aktariminin sayaclarini dondurur. */
+ZCS_API zcs_result_t ZCS_CALL ZCS_GetAudioStats(zcs_engine_t engine,
+                                                zcs_audio_stats_t* stats);
 
 /*
  * Son hata mesajini (NUL sonlandirilmis) cagiranin tamponuna kopyalar.
