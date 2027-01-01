@@ -480,8 +480,8 @@ ResolvedConfig ResolveConfig(const EncoderConfig& config) {
     resolved.width = config.width;
     resolved.height = config.height;
     resolved.fps = config.fps == 0 ? 60u : config.fps;
-    // Varsayilan GOP: 1 saniye (60 fps icin 60) -> Wi-Fi kaybinda hizli IDR toparlama
-    resolved.gop_size = config.gop_size == 0 ? std::max(1u, resolved.fps) : config.gop_size;
+    // Varsayilan GOP: 30 (60 fps'te 0.5 saniyede bir IDR -> aninda baslangic ve hizli toparlama)
+    resolved.gop_size = config.gop_size == 0 ? 30u : config.gop_size;
     if (config.bitrate_kbps == 0) {
         resolved.bitrate_kbps = resolved.profile == Profile::TvCompatible
                                     ? zcs::encode::HardwareEncoder::kDefaultCompatBitrateKbps
@@ -612,8 +612,8 @@ bool ApplyBackendOptions(AVCodecContext* cc,
             return true;
         }
         case Backend::Amf: {
-            const char* usage_values[] = {"lowlatency_high_quality", "lowlatency",
-                                          "ultralowlatency"};
+            const char* usage_values[] = {"ultralowlatency", "lowlatency",
+                                          "lowlatency_high_quality"};
             if (!SetOptionWithFallback(cc, "usage", usage_values, 3, notes, error)) {
                 return false;
             }
@@ -696,26 +696,76 @@ bool CreateFramePool(Session* session,
                      const ResolvedConfig& rc,
                      bool use_nv12,
                      std::string* error) {
-    // AMF/QSV yerel olarak NV12 bekler (BGRA girisi stride/swizzle paraziti uretir).
-    // AMD surucusunde MiscFlags=0 ve uygun BindFlags kombinasyonlarini sirayla dene.
-    const UINT kBindOptionsNv12[] = {
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-        D3D11_BIND_RENDER_TARGET,
-        D3D11_BIND_SHADER_RESOURCE,
-        0,
-    };
+    // AMD D3D11 surucusu NV12 texture array (ArraySize > 1) icin E_INVALIDARG
+    // verdiginden NV12 modunda dogrudan ArraySize=1 harici dokuyu olustur;
+    // boylece baslangicta "Could not create the texture (80070057)" logu cikmaz.
+    std::string last_error;
+    if (use_nv12 && device != nullptr) {
+        const UINT kExtBindFlags[] = {
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BIND_RENDER_TARGET,
+            D3D11_BIND_VIDEO_ENCODER | D3D11_BIND_RENDER_TARGET,
+            D3D11_BIND_SHADER_RESOURCE,
+            0,
+        };
+        for (const UINT bind_flags : kExtBindFlags) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = rc.width;
+            td.Height = rc.height;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_NV12;
+            td.SampleDesc.Count = 1;
+            td.SampleDesc.Quality = 0;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = bind_flags;
+            td.CPUAccessFlags = 0;
+            td.MiscFlags = 0;
+
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> ext_tex;
+            const HRESULT hr = device->CreateTexture2D(&td, nullptr, &ext_tex);
+            if (FAILED(hr)) {
+                last_error = FormatHResult("CreateTexture2D(NV12)", hr);
+                continue;
+            }
+
+            AVBufferRef* frames = av_hwframe_ctx_alloc(session->hw_device);
+            if (frames == nullptr) {
+                *error = "av_hwframe_ctx_alloc failed";
+                return false;
+            }
+            auto* fc = reinterpret_cast<AVHWFramesContext*>(frames->data);
+            fc->format = AV_PIX_FMT_D3D11;
+            fc->sw_format = AV_PIX_FMT_NV12;
+            fc->width = static_cast<int>(rc.width);
+            fc->height = static_cast<int>(rc.height);
+            fc->initial_pool_size = 0;
+            auto* hw = reinterpret_cast<AVD3D11VAFramesContext*>(fc->hwctx);
+            hw->texture = ext_tex.Get();
+            hw->texture->AddRef();
+            hw->BindFlags = bind_flags;
+            hw->MiscFlags = 0;
+
+            const int ret = av_hwframe_ctx_init(frames);
+            if (ret == 0) {
+                session->hw_frames = frames;
+                session->use_nv12_pool = true;
+                return true;
+            }
+            last_error = FormatError("av_hwframe_ctx_init(NV12)", ret);
+            av_buffer_unref(&frames);
+        }
+        *error = last_error;
+        return false;
+    }
+
+    // BGRA havuz yolu (ornek: NVENC lossless 4:4:4)
     const UINT kBindOptionsBgra[] = {
         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
         D3D11_BIND_SHADER_RESOURCE,
         0,
-        0,
     };
-    const UINT* bind_options = use_nv12 ? kBindOptionsNv12 : kBindOptionsBgra;
-    const int option_count = use_nv12 ? 4 : 3;
-
-    // 1) Standart FFmpeg havuz olusturma
-    std::string last_error;
-    for (int i = 0; i < option_count; ++i) {
+    for (const UINT bind_flags : kBindOptionsBgra) {
         AVBufferRef* frames = av_hwframe_ctx_alloc(session->hw_device);
         if (frames == nullptr) {
             *error = "av_hwframe_ctx_alloc failed";
@@ -723,89 +773,22 @@ bool CreateFramePool(Session* session,
         }
         auto* fc = reinterpret_cast<AVHWFramesContext*>(frames->data);
         fc->format = AV_PIX_FMT_D3D11;
-        fc->sw_format = use_nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_BGRA;
+        fc->sw_format = AV_PIX_FMT_BGRA;
         fc->width = static_cast<int>(rc.width);
         fc->height = static_cast<int>(rc.height);
         fc->initial_pool_size = static_cast<int>(kFramePoolSize);
         auto* hw = reinterpret_cast<AVD3D11VAFramesContext*>(fc->hwctx);
-        hw->BindFlags = bind_options[i];
+        hw->BindFlags = bind_flags;
         hw->MiscFlags = 0;
 
         const int ret = av_hwframe_ctx_init(frames);
         if (ret == 0) {
             session->hw_frames = frames;
-            session->use_nv12_pool = use_nv12;
+            session->use_nv12_pool = false;
             return true;
         }
-        last_error = FormatError(
-            use_nv12 ? "av_hwframe_ctx_init(D3D11 NV12 pool)"
-                     : "av_hwframe_ctx_init(D3D11 BGRA pool)",
-            ret);
+        last_error = FormatError("av_hwframe_ctx_init(D3D11 BGRA pool)", ret);
         av_buffer_unref(&frames);
-    }
-
-    // 2) Harici D3D11 texture yedek yolu (AMD surucusunde E_INVALIDARG icin)
-    if (use_nv12 && device != nullptr) {
-        const UINT kExtArrays[] = {1u, kFramePoolSize};
-        const UINT kExtBindFlags[] = {
-            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_RENDER_TARGET,
-            D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_VIDEO_ENCODER | D3D11_BIND_RENDER_TARGET,
-            D3D11_BIND_VIDEO_ENCODER,
-            0,
-        };
-        for (const UINT arr_size : kExtArrays) {
-            for (const UINT bind_flags : kExtBindFlags) {
-                D3D11_TEXTURE2D_DESC td{};
-                td.Width = rc.width;
-                td.Height = rc.height;
-                td.MipLevels = 1;
-                td.ArraySize = arr_size;
-                td.Format = DXGI_FORMAT_NV12;
-                td.SampleDesc.Count = 1;
-                td.SampleDesc.Quality = 0;
-                td.Usage = D3D11_USAGE_DEFAULT;
-                td.BindFlags = bind_flags;
-                td.CPUAccessFlags = 0;
-                td.MiscFlags = 0;
-
-                Microsoft::WRL::ComPtr<ID3D11Texture2D> ext_tex;
-                const HRESULT hr = device->CreateTexture2D(&td, nullptr, &ext_tex);
-                if (FAILED(hr)) {
-                    last_error = FormatHResult("CreateTexture2D(external NV12)", hr) +
-                                 " [arr=" + std::to_string(arr_size) +
-                                 " bind=0x" + std::to_string(bind_flags) + "]";
-                    continue;
-                }
-
-                AVBufferRef* frames = av_hwframe_ctx_alloc(session->hw_device);
-                if (frames == nullptr) {
-                    *error = "av_hwframe_ctx_alloc failed";
-                    return false;
-                }
-                auto* fc = reinterpret_cast<AVHWFramesContext*>(frames->data);
-                fc->format = AV_PIX_FMT_D3D11;
-                fc->sw_format = AV_PIX_FMT_NV12;
-                fc->width = static_cast<int>(rc.width);
-                fc->height = static_cast<int>(rc.height);
-                fc->initial_pool_size = 0; // Harici texture ArraySize kullanilir
-                auto* hw = reinterpret_cast<AVD3D11VAFramesContext*>(fc->hwctx);
-                hw->texture = ext_tex.Get();
-                hw->texture->AddRef();
-                hw->BindFlags = bind_flags;
-                hw->MiscFlags = 0;
-
-                const int ret = av_hwframe_ctx_init(frames);
-                if (ret == 0) {
-                    session->hw_frames = frames;
-                    session->use_nv12_pool = true;
-                    return true;
-                }
-                last_error = FormatError("av_hwframe_ctx_init(external NV12)", ret);
-                av_buffer_unref(&frames);
-            }
-        }
     }
 
     *error = last_error;

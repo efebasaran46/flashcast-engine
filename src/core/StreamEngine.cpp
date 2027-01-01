@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <utility>
+#include <wrl/client.h>
 
 namespace zcs::core {
 
@@ -588,6 +589,9 @@ void StreamEngine::LoopMain() {
 #if defined(ZCS_HAVE_FFMPEG)
     int64_t pts = 0;
 #endif
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> last_texture;
+    int startup_idrs_sent = 0;
+    auto next_startup_idr = stream_start;
 
     uint64_t prev_captured = 0;
     uint64_t prev_encoded = 0;
@@ -628,7 +632,7 @@ void StreamEngine::LoopMain() {
         const zcs::capture::CaptureDXGI::AcquireStatus acquire =
             capture_->AcquireFrame(10, &texture, &metadata);
 
-        if (acquire == zcs::capture::CaptureDXGI::AcquireStatus::Ok) {
+        auto encode_and_send = [&](ID3D11Texture2D* src_texture) {
             frames_captured_.fetch_add(1, std::memory_order_relaxed);
             const auto encode_start = clock::now();
 
@@ -644,11 +648,17 @@ void StreamEngine::LoopMain() {
                 std::lock_guard<std::mutex> lock(encode_mutex_);
 #if defined(ZCS_HAVE_FFMPEG)
                 if (encoder_ && encoder_->IsInitialized()) {
+                    // Ilk 2 saniye boyunca her 0.5 saniyede bir zorla IDR gonder (aninda baslangic)
+                    if (startup_idrs_sent < 4 && encode_start >= next_startup_idr) {
+                        encoder_->ForceKeyFrame();
+                        ++startup_idrs_sent;
+                        next_startup_idr = encode_start + std::chrono::milliseconds(500);
+                    }
                     const uint64_t timestamp_us = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::microseconds>(encode_start - stream_start)
                             .count());
                     zcs::encode::EncodedPacket packet;
-                    encode_ok = encoder_->EncodeTexture(texture, pts, &packet, &error_text);
+                    encode_ok = encoder_->EncodeTexture(src_texture, pts, &packet, &error_text);
                     if (encode_ok) {
                         ++pts;
                         if (packet.size > 0 && packet.data != nullptr) {
@@ -717,8 +727,38 @@ void StreamEngine::LoopMain() {
                     Fail(ZCS_ERR_ENCODER_FAILED, "Encode failed: " + error_text);
                 }
             }
+        };
+
+        if (acquire == zcs::capture::CaptureDXGI::AcquireStatus::Ok) {
+            // Son gecerli dokuyu GPU icinde sakla (Timeout durumunda sabit 60 FPS pompalamak icin)
+            D3D11_TEXTURE2D_DESC td{};
+            texture->GetDesc(&td);
+            bool need_alloc = !last_texture;
+            if (!need_alloc) {
+                D3D11_TEXTURE2D_DESC ld{};
+                last_texture->GetDesc(&ld);
+                if (ld.Width != td.Width || ld.Height != td.Height || ld.Format != td.Format) {
+                    need_alloc = true;
+                }
+            }
+            if (need_alloc) {
+                ID3D11Texture2D* owned = nullptr;
+                if (capture_->CopyToOwnedTexture(texture, &owned, nullptr) && owned != nullptr) {
+                    last_texture.Attach(owned);
+                }
+            } else {
+                capture_->CopyTexture(texture, last_texture.Get(), nullptr);
+            }
+
+            encode_and_send(texture);
             capture_->ReleaseFrame();
+        } else if (acquire == zcs::capture::CaptureDXGI::AcquireStatus::Timeout) {
+            // Sabit FPS: ekran degismemis olsa bile son dokuyu hedef FPS hizinda pompala
+            if (last_texture) {
+                encode_and_send(last_texture.Get());
+            }
         } else if (acquire == zcs::capture::CaptureDXGI::AcquireStatus::AccessLost) {
+            last_texture.Reset();
             frames_dropped_.fetch_add(1, std::memory_order_relaxed);
             const auto now = clock::now();
             if (now - last_access_lost_log >= std::chrono::seconds(1)) {

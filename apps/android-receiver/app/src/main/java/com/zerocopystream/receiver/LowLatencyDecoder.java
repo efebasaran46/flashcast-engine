@@ -16,7 +16,7 @@ import java.nio.ByteBuffer;
 public final class LowLatencyDecoder {
 
     private static final String TAG = "LowLatencyDecoder";
-    private static final long INPUT_TIMEOUT_US = 10_000;
+    private static final long INPUT_TIMEOUT_US = 1_000;
 
     private final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
     private MediaCodec codec;
@@ -104,7 +104,8 @@ public final class LowLatencyDecoder {
                 }
             }
 
-            int rendered = 0;
+            // Birikmis eski kareler varsa atla; yalnizca en guncel kareyi Surface'a bas.
+            int latestOutIdx = -1;
             while (true) {
                 int outIdx = codec.dequeueOutputBuffer(bufferInfo, 0);
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -119,13 +120,19 @@ public final class LowLatencyDecoder {
                     }
                     Log.i(TAG, "Output format changed: " + width + "x" + height);
                 } else if (outIdx >= 0) {
-                    codec.releaseOutputBuffer(outIdx, true);
-                    rendered++;
+                    if (latestOutIdx >= 0) {
+                        codec.releaseOutputBuffer(latestOutIdx, false);
+                    }
+                    latestOutIdx = outIdx;
                 } else {
                     break;
                 }
             }
-            return rendered;
+            if (latestOutIdx >= 0) {
+                codec.releaseOutputBuffer(latestOutIdx, true);
+                return 1;
+            }
+            return 0;
         } catch (IllegalStateException e) {
             Log.w(TAG, "MediaCodec decode error: " + e.getMessage());
             return -1;
