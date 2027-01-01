@@ -356,6 +356,18 @@ else()
     target_compile_options(FlashCastHost PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 endif()
 
+if(MINGW)
+    foreach(target ZeroCopyStream ZeroCopyReceiver FlashCastHost)
+        target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++)
+        target_link_libraries(${target} PRIVATE
+            -Wl,-Bstatic
+            -lstdc++
+            -lwinpthread
+            -Wl,-Bdynamic
+        )
+    endforeach()
+endif()
+
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------

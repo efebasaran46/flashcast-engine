@@ -13,3 +13,4 @@ apps/android-receiver/local.properties
 *.apk
 __pycache__/
 *.pyc
+.git
