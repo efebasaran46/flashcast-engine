@@ -40,7 +40,12 @@ public final class LowLatencyDecoder {
         return height;
     }
 
-    public synchronized boolean configure(String mime, Surface surface, int initialWidth, int initialHeight) {
+    public synchronized boolean configure(String mime,
+                                          Surface surface,
+                                          int initialWidth,
+                                          int initialHeight,
+                                          byte[] csd0,
+                                          byte[] csd1) {
         release();
         if (mime == null || surface == null || !surface.isValid()) {
             return false;
@@ -51,6 +56,12 @@ public final class LowLatencyDecoder {
 
         try {
             MediaFormat format = MediaFormat.createVideoFormat(mime, w, h);
+            if (csd0 != null && csd0.length > 0) {
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+            }
+            if (csd1 != null && csd1.length > 0) {
+                format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1));
+            }
             // Android 11+ (API 30) resmi dusuk gecikme bayragi
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
@@ -72,7 +83,9 @@ public final class LowLatencyDecoder {
             activeMime = mime;
             width = w;
             height = h;
-            Log.i(TAG, "MediaCodec started: " + created.getName() + " mime=" + mime);
+            Log.i(TAG, "MediaCodec started (lazy): " + created.getName() + " mime=" + mime
+                    + " csd0=" + (csd0 != null ? csd0.length : 0)
+                    + " csd1=" + (csd1 != null ? csd1.length : 0));
             return true;
         } catch (IOException | IllegalArgumentException | IllegalStateException e) {
             Log.e(TAG, "MediaCodec configure failed for " + mime, e);

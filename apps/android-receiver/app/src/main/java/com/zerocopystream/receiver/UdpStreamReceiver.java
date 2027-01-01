@@ -11,6 +11,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -25,7 +26,8 @@ public final class UdpStreamReceiver {
     private static final String TAG = "UdpStreamReceiver";
     private static final int RECV_BUFFER_BYTES = 8 * 1024 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 100;
-    private static final long FRAME_TIMEOUT_NS = 200_000_000L; // 200 ms
+    private static final long FRAME_TIMEOUT_NS = 200_000_000L;     // 200 ms
+    private static final long STREAM_IDLE_RESET_NS = 1_500_000_000L; // 1.5 s
 
     public interface StatsListener {
         void onStats(Stats stats);
@@ -79,10 +81,22 @@ public final class UdpStreamReceiver {
     private final StatsListener statsListener;
     private final LowLatencyDecoder decoder = new LowLatencyDecoder();
 
+    private final Object decoderLock = new Object();
     private volatile boolean running;
     private volatile Surface targetSurface;
     private Thread workerThread;
     private DatagramSocket socket;
+
+    // Surface henuz hazir degilken gelen son gecerli IDR karesi
+    private byte[] pendingIdrData;
+    private String pendingIdrMime;
+    private byte[] pendingIdrCsd0;
+    private byte[] pendingIdrCsd1;
+    private long pendingIdrPtsUs;
+    private String activeMime;
+    private byte[] lastCsd0;
+    private byte[] lastCsd1;
+    private volatile boolean waitingForIdr = true;
 
     public UdpStreamReceiver(int listenPort, String deviceName, StatsListener statsListener) {
         this.listenPort = listenPort > 0 ? listenPort : StreamProtocol.DEFAULT_PORT;
@@ -93,9 +107,33 @@ public final class UdpStreamReceiver {
     }
 
     public void setSurface(Surface surface) {
-        this.targetSurface = surface;
-        if (surface == null) {
-            decoder.release();
+        synchronized (decoderLock) {
+            this.targetSurface = surface;
+            if (surface == null || !surface.isValid()) {
+                decoder.release();
+                waitingForIdr = true;
+                return;
+            }
+
+            // Surface hazir oldugu an bellekte bekleyen IDR varsa hic beklemeden
+            // MediaCodec'i kur ve ilk kareyi hemen ekrana bas.
+            if (pendingIdrData != null && pendingIdrMime != null && pendingIdrCsd0 != null) {
+                activeMime = pendingIdrMime;
+                lastCsd0 = pendingIdrCsd0;
+                lastCsd1 = pendingIdrCsd1;
+                if (decoder.configure(activeMime, surface, 1920, 1080, lastCsd0, lastCsd1)) {
+                    int rendered = decoder.decodeFrame(
+                            pendingIdrData, pendingIdrData.length, pendingIdrPtsUs, true);
+                    if (rendered >= 0) {
+                        waitingForIdr = false;
+                        pendingIdrData = null;
+                        Log.i(TAG, "Started immediately from cached pendingIdrFrame");
+                    } else {
+                        decoder.release();
+                        waitingForIdr = true;
+                    }
+                }
+            }
         }
     }
 
@@ -152,8 +190,17 @@ public final class UdpStreamReceiver {
 
         boolean haveLastFrameId = false;
         long lastFrameId = 0;
-        boolean waitingForIdr = true;
-        String activeMime = null;
+        long lastPacketNs = 0;
+        synchronized (decoderLock) {
+            waitingForIdr = true;
+            activeMime = null;
+            lastCsd0 = null;
+            lastCsd1 = null;
+            pendingIdrData = null;
+            pendingIdrMime = null;
+            pendingIdrCsd0 = null;
+            pendingIdrCsd1 = null;
+        }
 
         long statStartNs = System.nanoTime();
         long windowBytes = 0;
@@ -176,6 +223,26 @@ public final class UdpStreamReceiver {
                         waitingForIdr = true;
                         framesDropped++;
                     }
+                }
+                // 1.5 saniye hic paket gelmediyse decoder'i sifirla (yeni yayin gelince bastan kur)
+                if (lastPacketNs > 0 && nowNs - lastPacketNs > STREAM_IDLE_RESET_NS) {
+                    synchronized (decoderLock) {
+                        if (decoder.isConfigured() || activeMime != null || !waitingForIdr || pendingIdrData != null) {
+                            Log.i(TAG, "Stream idle >1.5s; resetting decoder to wait for IDR");
+                            decoder.release();
+                            pending.clear();
+                            activeMime = null;
+                            lastCsd0 = null;
+                            lastCsd1 = null;
+                            pendingIdrData = null;
+                            pendingIdrMime = null;
+                            pendingIdrCsd0 = null;
+                            pendingIdrCsd1 = null;
+                            haveLastFrameId = false;
+                            waitingForIdr = true;
+                        }
+                    }
+                    lastPacketNs = 0;
                 }
                 statStartNs = maybeEmitStats(statStartNs, windowFrames, windowBytes,
                         decodeMsEma, activeMime, packetsReceived, framesDropped, discoveryReplies);
@@ -224,8 +291,8 @@ public final class UdpStreamReceiver {
                 continue;
             }
             packetsReceived++;
-
             long nowNs = System.nanoTime();
+            lastPacketNs = nowNs;
             PendingFrame entry = pending.get(hdr.frameId);
             if (entry == null) {
                 entry = new PendingFrame(hdr.totalPackets, hdr.flags, hdr.timestampUs, nowNs);
@@ -272,43 +339,70 @@ public final class UdpStreamReceiver {
                 int frameLen = frameData.length;
 
                 String detected = StreamProtocol.detectMimeFromAnnexB(frameData, frameLen);
-                if (detected != null && !detected.equals(activeMime)) {
-                    activeMime = detected;
-                    decoder.release();
-                }
+                synchronized (decoderLock) {
+                    String candidateMime = detected != null ? detected : activeMime;
 
-                boolean isKey = (entry.flags & (StreamProtocol.FLAG_KEYFRAME | StreamProtocol.FLAG_IDR)) != 0
-                        || StreamProtocol.containsIdrNal(frameData, frameLen, activeMime);
+                    boolean isKey = (entry.flags & (StreamProtocol.FLAG_KEYFRAME | StreamProtocol.FLAG_IDR)) != 0
+                            || StreamProtocol.containsIdrNal(frameData, frameLen, candidateMime);
 
-                if (waitingForIdr) {
-                    if (!isKey || activeMime == null) {
-                        framesDropped++;
+                    // Tembel (lazy) baslatma & codec/cozunurluk degisimi:
+                    // SPS+PPS (HEVC: VPS+SPS+PPS) iceren ilk gecerli IDR gelince MediaCodec'i sifirdan kur.
+                    Surface surface = targetSurface;
+                    if (isKey && candidateMime != null) {
+                        byte[][] csd = StreamProtocol.extractCsdBuffers(frameData, frameLen, candidateMime);
+                        if (csd != null) {
+                            // Surface henuz hazir degilse son IDR karesini bellekte sakla!
+                            if (surface == null || !surface.isValid()) {
+                                pendingIdrData = Arrays.copyOf(frameData, frameLen);
+                                pendingIdrMime = candidateMime;
+                                pendingIdrCsd0 = csd[0];
+                                pendingIdrCsd1 = csd[1];
+                                pendingIdrPtsUs = entry.timestampUs;
+                                continue;
+                            }
+
+                            boolean mimeChanged = !candidateMime.equals(activeMime);
+                            boolean csdChanged = !Arrays.equals(csd[0], lastCsd0)
+                                    || !Arrays.equals(csd[1], lastCsd1);
+                            if (!decoder.isConfigured() || mimeChanged || csdChanged) {
+                                activeMime = candidateMime;
+                                lastCsd0 = csd[0];
+                                lastCsd1 = csd[1];
+                                pendingIdrData = null;
+                                if (!decoder.configure(activeMime, surface, 1920, 1080, lastCsd0, lastCsd1)) {
+                                    waitingForIdr = true;
+                                    continue;
+                                }
+                                waitingForIdr = false;
+                            }
+                        }
+                    }
+
+                    if (waitingForIdr) {
+                        if (!isKey || !decoder.isConfigured()) {
+                            framesDropped++;
+                            continue;
+                        }
+                        waitingForIdr = false;
+                        decoder.flush();
+                    }
+
+                    if (surface == null || !surface.isValid() || !decoder.isConfigured()) {
                         continue;
                     }
-                    waitingForIdr = false;
-                    decoder.flush();
-                }
 
-                Surface surface = targetSurface;
-                if (surface == null || !surface.isValid() || activeMime == null) {
-                    continue;
-                }
-                if (!decoder.isConfigured()) {
-                    if (!decoder.configure(activeMime, surface, 1920, 1080)) {
+                    long t0 = System.nanoTime();
+                    int rendered = decoder.decodeFrame(frameData, frameLen, entry.timestampUs, isKey);
+                    if (rendered < 0) {
                         waitingForIdr = true;
-                        continue;
+                        lastCsd0 = null;
+                        lastCsd1 = null;
+                        decoder.release();
+                    } else if (rendered > 0) {
+                        double ms = (System.nanoTime() - t0) / 1_000_000.0;
+                        decodeMsEma = decodeMsEma <= 0.0 ? ms : (decodeMsEma * 0.8 + ms * 0.2);
+                        windowFrames += rendered;
                     }
-                }
-
-                long t0 = System.nanoTime();
-                int rendered = decoder.decodeFrame(frameData, frameLen, entry.timestampUs, isKey);
-                if (rendered < 0) {
-                    waitingForIdr = true;
-                    decoder.release();
-                } else if (rendered > 0) {
-                    double ms = (System.nanoTime() - t0) / 1_000_000.0;
-                    decodeMsEma = decodeMsEma <= 0.0 ? ms : (decodeMsEma * 0.8 + ms * 0.2);
-                    windowFrames += rendered;
                 }
             }
 

@@ -149,6 +149,98 @@ public final class StreamProtocol {
         return null;
     }
 
+    /**
+     * Annex-B IDR karesinden codec yapilandirma tamponlarini (csd-0 / csd-1) cikarir.
+     * H.264: csd-0 = SPS (start code dahil), csd-1 = PPS (start code dahil).
+     * HEVC : csd-0 = VPS+SPS+PPS (start code dahil), csd-1 = null.
+     * Eksikse null dondurur.
+     */
+    public static byte[][] extractCsdBuffers(byte[] data, int length, String mime) {
+        if (data == null || length < 4 || mime == null) {
+            return null;
+        }
+        java.io.ByteArrayOutputStream sps = new java.io.ByteArrayOutputStream();
+        java.io.ByteArrayOutputStream pps = new java.io.ByteArrayOutputStream();
+        java.io.ByteArrayOutputStream vps = new java.io.ByteArrayOutputStream();
+
+        int i = 0;
+        while (i + 3 <= length) {
+            int sc = 0;
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) {
+                    sc = 3;
+                } else if (i + 4 <= length && data[i + 2] == 0 && data[i + 3] == 1) {
+                    sc = 4;
+                }
+            }
+            if (sc == 0) {
+                i++;
+                continue;
+            }
+            int nalStart = i;
+            int nalBody = i + sc;
+            if (nalBody >= length) {
+                break;
+            }
+            // Sonraki start code'u bul
+            int next = nalBody + 1;
+            while (next + 3 <= length) {
+                if (data[next] == 0 && data[next + 1] == 0
+                        && (data[next + 2] == 1
+                        || (next + 4 <= length && data[next + 2] == 0 && data[next + 3] == 1))) {
+                    break;
+                }
+                next++;
+            }
+            if (next + 3 > length) {
+                next = length;
+            }
+            int nalLen = next - nalStart;
+            int b = data[nalBody] & 0xFF;
+
+            if (MIME_H264.equals(mime)) {
+                int t = b & 0x1F;
+                if (t == 7 && sps.size() == 0) {
+                    sps.write(data, nalStart, nalLen);
+                } else if (t == 8 && pps.size() == 0) {
+                    pps.write(data, nalStart, nalLen);
+                }
+            } else if (MIME_HEVC.equals(mime)) {
+                int t = (b >> 1) & 0x3F;
+                if (t == 32 && vps.size() == 0) {
+                    vps.write(data, nalStart, nalLen);
+                } else if (t == 33 && sps.size() == 0) {
+                    sps.write(data, nalStart, nalLen);
+                } else if (t == 34 && pps.size() == 0) {
+                    pps.write(data, nalStart, nalLen);
+                }
+            }
+            i = next;
+        }
+
+        if (MIME_H264.equals(mime)) {
+            if (sps.size() > 0 && pps.size() > 0) {
+                return new byte[][]{sps.toByteArray(), pps.toByteArray()};
+            }
+            return null;
+        }
+        if (MIME_HEVC.equals(mime)) {
+            if (vps.size() > 0 && sps.size() > 0 && pps.size() > 0) {
+                java.io.ByteArrayOutputStream combined = new java.io.ByteArrayOutputStream(
+                        vps.size() + sps.size() + pps.size());
+                byte[] vb = vps.toByteArray();
+                byte[] sb = sps.toByteArray();
+                byte[] pb = pps.toByteArray();
+                combined.write(vb, 0, vb.length);
+                combined.write(sb, 0, sb.length);
+                combined.write(pb, 0, pb.length);
+                return new byte[][]{combined.toByteArray(), null};
+            }
+            return null;
+        }
+        return null;
+    }
+
     public static boolean containsIdrNal(byte[] data, int length, String mime) {
         boolean checkH264 = mime == null || MIME_H264.equals(mime);
         boolean checkHevc = mime == null || MIME_HEVC.equals(mime);
