@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -24,12 +25,14 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.TextView;
 
 import java.net.Inet4Address;
 import java.net.NetworkInterface;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.Locale;
 
 /**
@@ -69,12 +72,18 @@ public final class MainActivity extends Activity
     private View senderPanel;
     private EditText senderIpInput;
     private RadioGroup senderQualityGroup;
+    private RadioGroup senderFpsGroup;
+    private RadioGroup senderBitrateGroup;
+    private RadioGroup senderCodecGroup;
     private CheckBox senderAudioCheck;
     private Button senderToggleButton;
+    private TextView senderLiveStats;
     private TextView senderStatusText;
     private boolean senderMode;
     private boolean senderStreaming;
     private boolean pendingStartAfterAudioPermission;
+    private boolean updatingFpsOptions;
+    private final HashMap<String, Boolean> fpsSupportCache = new HashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,8 +111,12 @@ public final class MainActivity extends Activity
         senderPanel = findViewById(R.id.sender_panel);
         senderIpInput = findViewById(R.id.sender_ip_input);
         senderQualityGroup = findViewById(R.id.sender_quality_group);
+        senderFpsGroup = findViewById(R.id.sender_fps_group);
+        senderBitrateGroup = findViewById(R.id.sender_bitrate_group);
+        senderCodecGroup = findViewById(R.id.sender_codec_group);
         senderAudioCheck = findViewById(R.id.sender_audio_check);
         senderToggleButton = findViewById(R.id.sender_toggle_button);
+        senderLiveStats = findViewById(R.id.sender_live_stats);
         senderStatusText = findViewById(R.id.sender_status_text);
 
         surfaceView.getHolder().addCallback(this);
@@ -117,8 +130,13 @@ public final class MainActivity extends Activity
         modeReceiverButton.setOnClickListener(view -> setMode(false));
         modeSenderButton.setOnClickListener(view -> setMode(true));
         senderToggleButton.setOnClickListener(view -> onSenderToggleClicked());
+        senderQualityGroup.setOnCheckedChangeListener((group, checkedId) ->
+                updateFpsCapabilities());
+        senderCodecGroup.setOnCheckedChangeListener((group, checkedId) ->
+                updateFpsCapabilities());
         updateModeButtons();
         updateSenderControls();
+        updateFpsCapabilities();
         refreshNetworkAddress();
 
         String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
@@ -281,11 +299,153 @@ public final class MainActivity extends Activity
         }
         boolean idle = !senderStreaming;
         senderIpInput.setEnabled(idle);
-        for (int i = 0; i < senderQualityGroup.getChildCount(); i++) {
-            senderQualityGroup.getChildAt(i).setEnabled(idle);
-        }
+        setRadioGroupEnabled(senderQualityGroup, idle);
+        setRadioGroupEnabled(senderBitrateGroup, idle);
+        setRadioGroupEnabled(senderCodecGroup, idle);
         senderAudioCheck.setEnabled(idle);
+        updateFpsCapabilities();
         senderToggleButton.setText(senderStreaming ? R.string.sender_stop : R.string.sender_start);
+        if (senderLiveStats != null) {
+            senderLiveStats.setVisibility(senderStreaming ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private static void setRadioGroupEnabled(RadioGroup group, boolean enabled) {
+        if (group == null) {
+            return;
+        }
+        for (int i = 0; i < group.getChildCount(); i++) {
+            group.getChildAt(i).setEnabled(enabled);
+        }
+    }
+
+    private int selectedResolutionShortSide() {
+        int id = senderQualityGroup != null
+                ? senderQualityGroup.getCheckedRadioButtonId()
+                : R.id.sender_res_720;
+        if (id == R.id.sender_res_1080) {
+            return 1080;
+        }
+        if (id == R.id.sender_res_540) {
+            return 540;
+        }
+        return 720;
+    }
+
+    private int selectedFps() {
+        int id = senderFpsGroup != null
+                ? senderFpsGroup.getCheckedRadioButtonId()
+                : R.id.sender_fps_60;
+        if (id == R.id.sender_fps_30) {
+            return 30;
+        }
+        if (id == R.id.sender_fps_90) {
+            return 90;
+        }
+        if (id == R.id.sender_fps_120) {
+            return 120;
+        }
+        return 60;
+    }
+
+    private int selectedBitrateBps() {
+        int id = senderBitrateGroup != null
+                ? senderBitrateGroup.getCheckedRadioButtonId()
+                : R.id.sender_bitrate_6;
+        if (id == R.id.sender_bitrate_4) {
+            return 4_000_000;
+        }
+        if (id == R.id.sender_bitrate_10) {
+            return 10_000_000;
+        }
+        if (id == R.id.sender_bitrate_15) {
+            return 15_000_000;
+        }
+        return 6_000_000;
+    }
+
+    private String selectedCodecMime() {
+        int id = senderCodecGroup != null
+                ? senderCodecGroup.getCheckedRadioButtonId()
+                : R.id.sender_codec_h264;
+        return id == R.id.sender_codec_h265
+                ? StreamProtocol.MIME_HEVC : StreamProtocol.MIME_H264;
+    }
+
+    /**
+     * Telefonun fiziksel ekran en-boy oranini koruyarak kisa kenari hedef
+     * cozunurluge esitler (ornek: 20:9 ekran + 720p -> 1600x720).
+     */
+    @SuppressWarnings("deprecation")
+    private int[] computeTargetSize(int shortSide) {
+        DisplayMetrics metrics = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+        int realW = metrics.widthPixels;
+        int realH = metrics.heightPixels;
+        if (realW <= 0 || realH <= 0) {
+            DisplayMetrics fallback = getResources().getDisplayMetrics();
+            realW = fallback.widthPixels;
+            realH = fallback.heightPixels;
+        }
+        boolean landscape = realW >= realH;
+        int longSide = Math.max(realW, realH);
+        int shortReal = Math.max(1, Math.min(realW, realH));
+        double aspect = (double) longSide / (double) shortReal;
+        int scaledShort = shortSide & ~1;
+        if (scaledShort < 2) {
+            scaledShort = 2;
+        }
+        int scaledLong = (int) Math.round(scaledShort * aspect);
+        scaledLong = (scaledLong + 1) & ~1;
+        if (scaledLong < scaledShort) {
+            scaledLong = scaledShort;
+        }
+        return landscape
+                ? new int[]{scaledLong, scaledShort}
+                : new int[]{scaledShort, scaledLong};
+    }
+
+    private boolean isFpsSupportedCached(String mime, int width, int height, int fps) {
+        String key = mime + "|" + width + "x" + height + "@" + fps;
+        Boolean cached = fpsSupportCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        boolean supported = ScreenStreamer.isFpsSupported(mime, width, height, fps);
+        fpsSupportCache.put(key, supported);
+        return supported;
+    }
+
+    private void updateFpsCapabilities() {
+        if (updatingFpsOptions || senderQualityGroup == null || senderFpsGroup == null
+                || senderCodecGroup == null) {
+            return;
+        }
+        updatingFpsOptions = true;
+        try {
+            boolean idle = !senderStreaming;
+            int[] size = computeTargetSize(selectedResolutionShortSide());
+            String mime = selectedCodecMime();
+            int[] ids = {R.id.sender_fps_30, R.id.sender_fps_60,
+                    R.id.sender_fps_90, R.id.sender_fps_120};
+            int[] values = {30, 60, 90, 120};
+            for (int i = 0; i < ids.length; i++) {
+                RadioButton button = findViewById(ids[i]);
+                boolean hwSupported = values[i] <= 60
+                        || isFpsSupportedCached(mime, size[0], size[1], values[i]);
+                button.setEnabled(idle && hwSupported);
+                button.setAlpha(hwSupported ? 1f : 0.4f);
+            }
+            RadioButton fps90 = findViewById(R.id.sender_fps_90);
+            RadioButton fps120 = findViewById(R.id.sender_fps_120);
+            int checked = senderFpsGroup.getCheckedRadioButtonId();
+            if (idle && ((checked == R.id.sender_fps_90 && !fps90.isEnabled())
+                    || (checked == R.id.sender_fps_120 && !fps120.isEnabled()))) {
+                senderFpsGroup.check(R.id.sender_fps_60);
+            }
+        } finally {
+            updatingFpsOptions = false;
+        }
     }
 
     private void onSenderToggleClicked() {
@@ -359,10 +519,12 @@ public final class MainActivity extends Activity
             senderStatusText.setText(R.string.sender_ip_invalid);
             return;
         }
-        boolean fullHd = senderQualityGroup.getCheckedRadioButtonId() == R.id.sender_res_1080;
-        int width = fullHd ? 1920 : 1280;
-        int height = fullHd ? 1080 : 720;
-        int bitrate = fullHd ? 10_000_000 : 6_000_000;
+        int[] size = computeTargetSize(selectedResolutionShortSide());
+        int width = size[0];
+        int height = size[1];
+        int bitrate = selectedBitrateBps();
+        int fps = selectedFps();
+        String codecMime = selectedCodecMime();
         boolean audio = senderAudioCheck.isChecked();
 
         Intent serviceIntent = new Intent(this, ScreenCastService.class);
@@ -374,6 +536,8 @@ public final class MainActivity extends Activity
         serviceIntent.putExtra(ScreenCastService.EXTRA_WIDTH, width);
         serviceIntent.putExtra(ScreenCastService.EXTRA_HEIGHT, height);
         serviceIntent.putExtra(ScreenCastService.EXTRA_BITRATE, bitrate);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_FPS, fps);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_CODEC, codecMime);
         serviceIntent.putExtra(ScreenCastService.EXTRA_AUDIO, audio);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent);
@@ -381,6 +545,9 @@ public final class MainActivity extends Activity
             startService(serviceIntent);
         }
         senderStreaming = true;
+        if (senderLiveStats != null) {
+            senderLiveStats.setText(R.string.sender_live_stats_placeholder);
+        }
         updateSenderControls();
         senderStatusText.setText(R.string.sender_starting);
     }
@@ -411,18 +578,22 @@ public final class MainActivity extends Activity
 
     @Override
     public void onScreenCastState(boolean running, String message) {
+        boolean wasStreaming = senderStreaming;
         senderStreaming = running;
         if (message != null && !message.isEmpty()) {
             senderStatusText.setText(message);
+        }
+        if (running && !wasStreaming && senderLiveStats != null) {
+            senderLiveStats.setText(R.string.sender_live_stats_placeholder);
         }
         updateSenderControls();
     }
 
     @Override
     public void onScreenCastStats(double fps, double mbps) {
-        if (senderMode && senderStreaming) {
-            senderStatusText.setText(String.format(Locale.US,
-                    "Yayında · %.1f FPS · %.2f Mbps", fps, mbps));
+        if (senderMode && senderStreaming && senderLiveStats != null) {
+            senderLiveStats.setText(String.format(Locale.US,
+                    "FPS %.1f · %.2f Mbps", fps, mbps));
         }
     }
 

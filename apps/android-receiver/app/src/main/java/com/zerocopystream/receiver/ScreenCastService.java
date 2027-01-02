@@ -33,6 +33,8 @@ public final class ScreenCastService extends Service {
     public static final String EXTRA_WIDTH = "width";
     public static final String EXTRA_HEIGHT = "height";
     public static final String EXTRA_BITRATE = "bitrate";
+    public static final String EXTRA_FPS = "fps";
+    public static final String EXTRA_CODEC = "codec";
     public static final String EXTRA_AUDIO = "audio";
 
     private static final String CHANNEL_ID = "screencast";
@@ -114,10 +116,13 @@ public final class ScreenCastService extends Service {
         int width = intent.getIntExtra(EXTRA_WIDTH, 1280);
         int height = intent.getIntExtra(EXTRA_HEIGHT, 720);
         int bitrate = intent.getIntExtra(EXTRA_BITRATE, 6_000_000);
+        int fps = intent.getIntExtra(EXTRA_FPS, 60);
+        String codec = intent.getStringExtra(EXTRA_CODEC);
         boolean audio = intent.getBooleanExtra(EXTRA_AUDIO, false);
 
         final int generation = ++streamGeneration;
-        streamer = new ScreenStreamer(this, projection, ip, port, width, height, bitrate, audio,
+        streamer = new ScreenStreamer(this, projection, ip, port, width, height, bitrate, fps,
+                codec, audio,
                 new ScreenStreamer.Listener() {
                     @Override
                     public void onStatus(String message) {

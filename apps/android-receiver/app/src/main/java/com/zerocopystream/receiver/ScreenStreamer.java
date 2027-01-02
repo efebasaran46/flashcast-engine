@@ -9,9 +9,11 @@ import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -33,7 +35,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ScreenStreamer {
 
     private static final String TAG = "ScreenStreamer";
-    private static final int VIDEO_FPS = 60;
     private static final int AUDIO_SAMPLE_RATE = 48000;
     private static final int AUDIO_CHANNELS = 2;
     private static final int AUDIO_BITRATE = 128000;
@@ -59,6 +60,8 @@ public final class ScreenStreamer {
     private final int width;
     private final int height;
     private final int bitrateBps;
+    private final int fps;
+    private final String codecMime;
     private final boolean audioEnabled;
     private final Listener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -77,7 +80,8 @@ public final class ScreenStreamer {
     private long streamStartUs;
 
     public ScreenStreamer(Context context, MediaProjection projection, String targetIp, int targetPort,
-                          int width, int height, int bitrateBps, boolean audioEnabled, Listener listener) {
+                          int width, int height, int bitrateBps, int fps, String codecMime,
+                          boolean audioEnabled, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.projection = projection;
         this.targetIp = targetIp;
@@ -85,8 +89,49 @@ public final class ScreenStreamer {
         this.width = width;
         this.height = height;
         this.bitrateBps = bitrateBps;
+        this.fps = fps > 0 ? fps : 60;
+        this.codecMime = (codecMime == null || codecMime.isEmpty())
+                ? StreamProtocol.MIME_H264 : codecMime;
         this.audioEnabled = audioEnabled;
         this.listener = listener;
+    }
+
+    /**
+     * Secilen codec ve cozunurluk icin verilen FPS degerinin donanim kodlayici
+     * tarafindan desteklenip desteklenmedigini kontrol eder (90/120 FPS icin).
+     */
+    public static boolean isFpsSupported(String mime, int width, int height, int fps) {
+        if (mime == null || width <= 0 || height <= 0 || fps <= 0) {
+            return false;
+        }
+        try {
+            MediaCodecList codecList = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : codecList.getCodecInfos()) {
+                if (!info.isEncoder()) {
+                    continue;
+                }
+                boolean mimeMatches = false;
+                for (String type : info.getSupportedTypes()) {
+                    if (mime.equalsIgnoreCase(type)) {
+                        mimeMatches = true;
+                        break;
+                    }
+                }
+                if (!mimeMatches) {
+                    continue;
+                }
+                try {
+                    MediaCodecInfo.VideoCapabilities caps =
+                            info.getCapabilitiesForType(mime).getVideoCapabilities();
+                    if (caps != null && caps.areSizeAndRateSupported(width, height, fps)) {
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     public void start() {
@@ -200,28 +245,44 @@ public final class ScreenStreamer {
         VirtualDisplay virtualDisplay = null;
         byte[] cachedCsd = null;
         try {
-            String mime = StreamProtocol.MIME_H264;
+            String mime = codecMime;
+            String fallbackNote = null;
             try {
                 codec = MediaCodec.createEncoderByType(mime);
-            } catch (Exception h264Error) {
-                mime = StreamProtocol.MIME_HEVC;
-                codec = MediaCodec.createEncoderByType(mime);
+            } catch (Exception requestedError) {
+                String fallbackMime = StreamProtocol.MIME_HEVC.equals(mime)
+                        ? StreamProtocol.MIME_H264 : StreamProtocol.MIME_HEVC;
+                codec = MediaCodec.createEncoderByType(fallbackMime);
+                fallbackNote = StreamProtocol.MIME_HEVC.equals(mime)
+                        ? "H.265 desteklenmiyor; H.264 kullaniliyor."
+                        : "H.264 desteklenmiyor; H.265 kullaniliyor.";
+                mime = fallbackMime;
             }
             MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            try {
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
+            } catch (Exception ignored) {
+            }
+            try {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            } catch (Exception ignored) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                try {
+                    format.setInteger(MediaFormat.KEY_LATENCY, 1);
+                } catch (Exception ignored) {
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 try {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                 } catch (Exception ignored) {
                 }
-            }
-            try {
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            } catch (Exception ignored) {
             }
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             inputSurface = codec.createInputSurface();
@@ -238,17 +299,26 @@ public final class ScreenStreamer {
             if (virtualDisplay == null) {
                 throw new IllegalStateException("VirtualDisplay olusturulamadi");
             }
-            notifyStatus(mime.equals(StreamProtocol.MIME_HEVC)
-                    ? "H.265 ekran yayini baslatildi (" + width + "x" + height + ")."
-                    : "H.264 ekran yayini baslatildi (" + width + "x" + height + ").");
+            String codecLabel = mime.equals(StreamProtocol.MIME_HEVC) ? "H.265" : "H.264";
+            String startMessage = codecLabel + " ekran yayini baslatildi ("
+                    + width + "x" + height + " @ " + fps + " FPS).";
+            notifyStatus(fallbackNote != null ? fallbackNote + " " + startMessage : startMessage);
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long frameId = 0;
             long statStartNs = System.nanoTime();
             long statStartBytes = bytesSent.get();
             long statFrames = 0;
+            long syncStartNs = System.nanoTime();
+            final long[] syncRequestAtNs = {200_000_000L, 1_200_000_000L};
+            int syncRequestsDone = 0;
 
             while (running) {
+                if (syncRequestsDone < syncRequestAtNs.length
+                        && System.nanoTime() - syncStartNs >= syncRequestAtNs[syncRequestsDone]) {
+                    requestSyncFrame(codec);
+                    syncRequestsDone++;
+                }
                 int index = codec.dequeueOutputBuffer(info, 10000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (cachedCsd == null) {
@@ -343,6 +413,15 @@ public final class ScreenStreamer {
                 } catch (Exception ignored) {
                 }
             }
+        }
+    }
+
+    private static void requestSyncFrame(MediaCodec codec) {
+        try {
+            Bundle params = new Bundle();
+            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            codec.setParameters(params);
+        } catch (Exception ignored) {
         }
     }
 
