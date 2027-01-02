@@ -45,6 +45,8 @@ constexpr int IDC_FPS = 1007;
 constexpr int IDC_AUDIO = 1008;
 constexpr int IDC_STREAM = 1009;
 constexpr int IDC_STATUS = 1010;
+constexpr int IDC_CODEC = 1011;
+constexpr int IDC_RESOLUTION = 1012;
 
 constexpr COLORREF kBackground = RGB(15, 23, 28);
 constexpr COLORREF kPanel = RGB(25, 37, 43);
@@ -64,6 +66,8 @@ struct AppState {
     HWND monitor = nullptr;
     HWND profile = nullptr;
     HWND bitrate = nullptr;
+    HWND codec = nullptr;
+    HWND resolution = nullptr;
     HWND fps = nullptr;
     HWND audio = nullptr;
     HWND stream = nullptr;
@@ -281,52 +285,77 @@ void CreateControls(AppState* state) {
     state->monitor = CreateControl(0, L"COMBOBOX", L"",
         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 558, 195, 445, 220,
         state->window, IDC_MONITOR, state->body_font);
-    AddLabel(state, L"Encoding profile", 558, 235, 170, 20);
+    AddLabel(state, L"Encoding profile", 558, 231, 170, 20);
     state->profile = CreateControl(0, L"COMBOBOX", L"",
-        CBS_DROPDOWNLIST | WS_TABSTOP, 558, 260, 245, 180,
+        CBS_DROPDOWNLIST | WS_TABSTOP, 558, 255, 245, 180,
         state->window, IDC_PROFILE, state->body_font);
     SendMessageW(state->profile, CB_ADDSTRING, 0,
                  reinterpret_cast<LPARAM>(L"Android TV / Mobile   4:2:0"));
     SendMessageW(state->profile, CB_ADDSTRING, 0,
                  reinterpret_cast<LPARAM>(L"PC Lossless   4:4:4"));
     SendMessageW(state->profile, CB_SETCURSEL, 0, 0);
-    AddLabel(state, L"Mbps", 819, 235, 70, 20);
+    AddLabel(state, L"Mbps", 819, 231, 70, 20);
     state->bitrate = CreateControl(WS_EX_CLIENTEDGE, L"EDIT", L"15",
-        ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, 819, 260, 82, 34,
+        ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, 819, 255, 82, 34,
         state->window, IDC_BITRATE, state->body_font);
-    AddLabel(state, L"FPS", 920, 235, 60, 20);
+
+    AddLabel(state, L"Codec", 558, 291, 170, 20);
+    state->codec = CreateControl(0, L"COMBOBOX", L"",
+        CBS_DROPDOWNLIST | WS_TABSTOP, 558, 315, 445, 150,
+        state->window, IDC_CODEC, state->body_font);
+    SendMessageW(state->codec, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"H.264 (AVC - En Uyumlu)"));
+    SendMessageW(state->codec, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"H.265 (HEVC - Yüksek Sıkıştırma)"));
+    SendMessageW(state->codec, CB_SETCURSEL, 0, 0);
+
+    AddLabel(state, L"Resolution", 558, 351, 170, 20);
+    state->resolution = CreateControl(0, L"COMBOBOX", L"",
+        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 558, 375, 245, 180,
+        state->window, IDC_RESOLUTION, state->body_font);
+    SendMessageW(state->resolution, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"Doğal (Native)"));
+    SendMessageW(state->resolution, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"1280 x 720 (720p - TV / Düşük Bant)"));
+    SendMessageW(state->resolution, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"960 x 540 (540p - Ultra Akıcı)"));
+    SendMessageW(state->resolution, CB_SETCURSEL, 0, 0);
+
+    AddLabel(state, L"FPS", 816, 351, 60, 20);
     state->fps = CreateControl(0, L"COMBOBOX", L"",
-        CBS_DROPDOWNLIST | WS_TABSTOP, 920, 260, 83, 150,
+        CBS_DROPDOWNLIST | WS_TABSTOP, 816, 375, 191, 180,
         state->window, IDC_FPS, state->body_font);
-    SendMessageW(state->fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"60"));
-    SendMessageW(state->fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"120"));
-    SendMessageW(state->fps, CB_SETCURSEL, 0, 0);
+    SendMessageW(state->fps, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"30 FPS (Eski TV / Dengeli)"));
+    SendMessageW(state->fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"60 FPS (Akıcı)"));
+    SendMessageW(state->fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"120 FPS"));
+    SendMessageW(state->fps, CB_SETCURSEL, 1, 0);
 
     state->audio = CreateControl(0, L"BUTTON", L"Transfer system audio",
-        BS_AUTOCHECKBOX | WS_TABSTOP, 558, 310, 260, 30,
+        BS_AUTOCHECKBOX | WS_TABSTOP, 558, 415, 260, 30,
         state->window, IDC_AUDIO, state->body_font);
     SendMessageW(state->audio, BM_SETCHECK, BST_CHECKED, 0);
     state->stream = CreateControl(0, L"BUTTON", L"Start stream",
-        BS_OWNERDRAW | WS_TABSTOP, 52, 390, 951, 58,
+        BS_OWNERDRAW | WS_TABSTOP, 52, 502, 951, 58,
         state->window, IDC_STREAM, state->body_font);
     state->status = CreateControl(0, L"STATIC", L"Searching for receivers...",
-        SS_LEFT | SS_CENTERIMAGE, 52, 465, 951, 26,
+        SS_LEFT | SS_CENTERIMAGE, 52, 577, 951, 26,
         state->window, IDC_STATUS, state->body_font);
 
-    AddLabel(state, L"VIDEO FPS", 52, 535, 160, 20);
-    AddLabel(state, L"ENCODE LATENCY", 298, 535, 200, 20);
-    AddLabel(state, L"AUDIO PACKETS", 558, 535, 200, 20);
-    AddLabel(state, L"NETWORK", 819, 535, 160, 20);
+    AddLabel(state, L"VIDEO FPS", 52, 647, 160, 20);
+    AddLabel(state, L"ENCODE LATENCY", 298, 647, 200, 20);
+    AddLabel(state, L"AUDIO PACKETS", 558, 647, 200, 20);
+    AddLabel(state, L"NETWORK", 819, 647, 160, 20);
     state->fps_value = CreateControl(0, L"STATIC", L"0.0", SS_LEFT | SS_CENTERIMAGE,
-        52, 560, 210, 46, state->window, 0, state->metric_font);
+        52, 672, 210, 46, state->window, 0, state->metric_font);
     state->latency_value = CreateControl(0, L"STATIC", L"0.00 ms", SS_LEFT | SS_CENTERIMAGE,
-        298, 560, 230, 46, state->window, 0, state->metric_font);
+        298, 672, 230, 46, state->window, 0, state->metric_font);
     state->audio_packets_value = CreateControl(0, L"STATIC", L"0", SS_LEFT | SS_CENTERIMAGE,
-        558, 560, 210, 46, state->window, 0, state->metric_font);
+        558, 672, 210, 46, state->window, 0, state->metric_font);
     state->network_value = CreateControl(0, L"STATIC", L"0.00 Mbps", SS_LEFT | SS_CENTERIMAGE,
-        819, 560, 184, 46, state->window, 0, state->metric_font);
+        819, 672, 184, 46, state->window, 0, state->metric_font);
     AddLabel(state, L"Discovery remains active until you start a stream.",
-             52, 648, 800, 24);
+             52, 756, 800, 24);
     InitializeMonitors(state);
 }
 
@@ -343,9 +372,9 @@ void DrawWindow(AppState* state, HDC dc) {
     GetClientRect(state->window, &client);
     FillRect(dc, &client, state->background_brush);
     HPEN pen = CreatePen(PS_SOLID, 1, kPanelEdge);
-    DrawPanel(dc, state->panel_brush, pen, 28, 124, 524, 366);
-    DrawPanel(dc, state->panel_brush, pen, 542, 124, 1024, 366);
-    DrawPanel(dc, state->panel_brush, pen, 28, 510, 1024, 626);
+    DrawPanel(dc, state->panel_brush, pen, 28, 124, 524, 476);
+    DrawPanel(dc, state->panel_brush, pen, 542, 124, 1024, 476);
+    DrawPanel(dc, state->panel_brush, pen, 28, 622, 1024, 738);
     DeleteObject(pen);
 
     SetBkMode(dc, TRANSPARENT);
@@ -475,7 +504,21 @@ bool ReadConfigFromControls(AppState* state, zcs_config_t* config) {
     config->monitor_index = state->monitors[static_cast<size_t>(monitor_selection)].index;
     config->profile = SendMessageW(state->profile, CB_GETCURSEL, 0, 0) == 1
         ? ZCS_PROFILE_LOSSLESS_PC : ZCS_PROFILE_COMPAT_420;
-    config->fps = SendMessageW(state->fps, CB_GETCURSEL, 0, 0) == 1 ? 120u : 60u;
+    const LRESULT codec_selection = SendMessageW(state->codec, CB_GETCURSEL, 0, 0);
+    config->codec = codec_selection == 1 ? ZCS_CODEC_HEVC : ZCS_CODEC_H264;
+    const LRESULT resolution_selection = SendMessageW(state->resolution, CB_GETCURSEL, 0, 0);
+    if (resolution_selection == 1) {
+        config->target_width = 1280;
+        config->target_height = 720;
+    } else if (resolution_selection == 2) {
+        config->target_width = 960;
+        config->target_height = 540;
+    } else {
+        config->target_width = 0;
+        config->target_height = 0;
+    }
+    const LRESULT fps_selection = SendMessageW(state->fps, CB_GETCURSEL, 0, 0);
+    config->fps = fps_selection == 0 ? 30u : (fps_selection == 2 ? 120u : 60u);
 
     wchar_t bitrate_text[16]{};
     GetWindowTextW(state->bitrate, bitrate_text, _countof(bitrate_text));
@@ -511,6 +554,8 @@ void SetSettingsEnabled(AppState* state, bool enabled) {
     EnableWindow(state->monitor, enabled);
     EnableWindow(state->profile, enabled);
     EnableWindow(state->bitrate, enabled);
+    EnableWindow(state->codec, enabled);
+    EnableWindow(state->resolution, enabled);
     EnableWindow(state->fps, enabled);
     EnableWindow(state->audio, enabled);
 }
@@ -777,7 +822,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_command) {
     }
 
     constexpr DWORD window_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, 1052, 720};
+    RECT bounds{0, 0, 1052, 810};
     AdjustWindowRect(&bounds, window_style, FALSE);
     HWND window = CreateWindowExW(0, kWindowClass, L"FlashCast Host",
         window_style | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,

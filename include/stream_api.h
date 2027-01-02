@@ -161,7 +161,9 @@ typedef struct zcs_config {
 
     uint32_t                enable_discovery; /* 1: UDP broadcast/mDNS kesif acik */
     uint32_t                enable_audio;     /* 1: WASAPI loopback + Opus (FFmpeg/libopus varsa) */
-    uint32_t                reserved[7];      /* Ilerideki alanlar icin; sifir olmali */
+    uint32_t                target_width;     /* 0: monitorun dogal genisligi; else GPU ile olcekle */
+    uint32_t                target_height;    /* 0: monitorun dogal yuksekligi; else GPU ile olcekle */
+    uint32_t                reserved[5];      /* Ilerideki alanlar icin; sifir olmali */
 } zcs_config_t;
 
 /* Monitor bilgisi (ZCS_EnumerateMonitors ciktisi). */
@@ -288,7 +290,7 @@ ZCS_API const char* ZCS_CALL ZCS_GetVersionString(void);
  * Yapilandirmayi guvenli varsayilanlarla doldurur:
  *   profil=LOSSLESS_PC, codec/encoder=AUTO, monitor=0, imlec dahil,
  *   hedef port=ZCS_DEFAULT_PORT, fps=60, bitrate=otomatik, payload=1400,
- *   kesif acik, hedef adres bos.
+ *   kesif acik, hedef adres bos, hedef cozunurluk 0x0 (dogal).
  * Donus: ZCS_OK veya ZCS_ERR_INVALID_ARGUMENT.
  */
 ZCS_API zcs_result_t ZCS_CALL ZCS_InitDefaultConfig(zcs_config_t* config);

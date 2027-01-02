@@ -103,6 +103,14 @@ bool ValidateConfig(const zcs_config_t& config, std::string* error) {
         *error = "config.target_address is not NUL-terminated";
         return false;
     }
+    if ((config.target_width & 1u) != 0 || (config.target_height & 1u) != 0) {
+        *error = "config.target_width/target_height must be 0 or even (4:2:0 subsampling)";
+        return false;
+    }
+    if (config.target_width > 16384 || config.target_height > 16384) {
+        *error = "config.target_width/target_height exceed 16384 pixels";
+        return false;
+    }
     return true;
 }
 
@@ -155,6 +163,8 @@ ZCS_API zcs_result_t ZCS_CALL ZCS_InitDefaultConfig(zcs_config_t* config) {
 
     config->enable_discovery = 1;
     config->enable_audio = 1;
+    config->target_width = 0;  // 0: monitorun dogal cozunurlugu
+    config->target_height = 0;
     return ZCS_OK;
 }
 

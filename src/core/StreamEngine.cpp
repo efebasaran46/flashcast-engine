@@ -254,8 +254,11 @@ bool StreamEngine::CreateEncoderLocked(const zcs_config_t& cfg, std::string* err
             encoder_config.backend = zcs::encode::Backend::Auto;
             break;
     }
-    encoder_config.width = capture_->Width();
-    encoder_config.height = capture_->Height();
+    // Hedef cozunurluk 0 ise monitorun dogal boyutu kullanilir; aksi halde
+    // encoder havuzu/kodekci hedef boyutta acilir ve GPU VideoProcessorBlt
+    // yakalanan dokuyu CPU'ya indirmeden hedefe olcekler.
+    encoder_config.width = cfg.target_width != 0 ? cfg.target_width : capture_->Width();
+    encoder_config.height = cfg.target_height != 0 ? cfg.target_height : capture_->Height();
     encoder_config.fps = cfg.fps;
     encoder_config.bitrate_kbps = cfg.bitrate_kbps;
 

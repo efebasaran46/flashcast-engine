@@ -315,8 +315,13 @@ struct Session {
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessor> video_processor;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> vp_input_copy;
-    uint32_t vp_width = 0;
-    uint32_t vp_height = 0;
+    uint32_t vp_src_width = 0;
+    uint32_t vp_src_height = 0;
+    uint32_t vp_dst_width = 0;
+    uint32_t vp_dst_height = 0;
+    bool vp_output_nv12 = false;
+    uint32_t vp_copy_width = 0;
+    uint32_t vp_copy_height = 0;
 
     Session() = default;
     ~Session() { Reset(); }
@@ -340,8 +345,13 @@ struct Session {
         vp_enum.Reset();
         video_context.Reset();
         video_device.Reset();
-        vp_width = 0;
-        vp_height = 0;
+        vp_src_width = 0;
+        vp_src_height = 0;
+        vp_dst_width = 0;
+        vp_dst_height = 0;
+        vp_output_nv12 = false;
+        vp_copy_width = 0;
+        vp_copy_height = 0;
         use_nv12_pool = false;
         if (packet != nullptr) {
             av_packet_free(&packet);
@@ -386,10 +396,20 @@ private:
         vp_enum = std::move(other->vp_enum);
         video_processor = std::move(other->video_processor);
         vp_input_copy = std::move(other->vp_input_copy);
-        vp_width = other->vp_width;
-        other->vp_width = 0;
-        vp_height = other->vp_height;
-        other->vp_height = 0;
+        vp_src_width = other->vp_src_width;
+        other->vp_src_width = 0;
+        vp_src_height = other->vp_src_height;
+        other->vp_src_height = 0;
+        vp_dst_width = other->vp_dst_width;
+        other->vp_dst_width = 0;
+        vp_dst_height = other->vp_dst_height;
+        other->vp_dst_height = 0;
+        vp_output_nv12 = other->vp_output_nv12;
+        other->vp_output_nv12 = false;
+        vp_copy_width = other->vp_copy_width;
+        other->vp_copy_width = 0;
+        vp_copy_height = other->vp_copy_height;
+        other->vp_copy_height = 0;
     }
 };
 
@@ -798,11 +818,16 @@ bool CreateFramePool(Session* session,
 bool EnsureVideoProcessorForEncode(Session* session,
                                    ID3D11Device* device,
                                    ID3D11DeviceContext* context,
-                                   uint32_t width,
-                                   uint32_t height,
+                                   uint32_t src_width,
+                                   uint32_t src_height,
+                                   uint32_t dst_width,
+                                   uint32_t dst_height,
+                                   bool output_nv12,
                                    std::string* error) {
     if (session->video_processor && session->vp_enum &&
-        session->vp_width == width && session->vp_height == height) {
+        session->vp_src_width == src_width && session->vp_src_height == src_height &&
+        session->vp_dst_width == dst_width && session->vp_dst_height == dst_height &&
+        session->vp_output_nv12 == output_nv12) {
         return true;
     }
 
@@ -824,49 +849,64 @@ bool EnsureVideoProcessorForEncode(Session* session,
     session->video_processor.Reset();
     session->vp_enum.Reset();
 
+    // Kaynak ve hedef boyutlar ayri verilir: VideoProcessorBlt GPU uzerinde
+    // src -> dst olceklemesini (orn. 1920x1080 -> 1280x720) yapar.
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
     desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    desc.InputWidth = width;
-    desc.InputHeight = height;
-    desc.OutputWidth = width;
-    desc.OutputHeight = height;
+    desc.InputWidth = src_width;
+    desc.InputHeight = src_height;
+    desc.OutputWidth = dst_width;
+    desc.OutputHeight = dst_height;
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
     HRESULT hr = session->video_device->CreateVideoProcessorEnumerator(&desc, &session->vp_enum);
     if (FAILED(hr)) {
-        *error = FormatHResult("CreateVideoProcessorEnumerator(BGRA->NV12)", hr);
+        *error = FormatHResult("CreateVideoProcessorEnumerator(BGRA blit)", hr);
         return false;
     }
     hr = session->video_device->CreateVideoProcessor(session->vp_enum.Get(), 0, &session->video_processor);
     if (FAILED(hr)) {
-        *error = FormatHResult("CreateVideoProcessor(BGRA->NV12)", hr);
+        *error = FormatHResult("CreateVideoProcessor(BGRA blit)", hr);
         return false;
     }
 
-    // BT.709 sinirli aralik (encoder renk etiketleriyle uyumlu)
+    // Giris BGRA (RGB full BT.709); cikis NV12 ise YCbCr studio BT.709
+    // (encoder renk etiketleriyle uyumlu), BGRA ise RGB full BT.709.
     Microsoft::WRL::ComPtr<ID3D11VideoContext1> vc1;
     if (SUCCEEDED(session->video_context.As(&vc1)) && vc1) {
         vc1->VideoProcessorSetStreamColorSpace1(
             session->video_processor.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         vc1->VideoProcessorSetOutputColorSpace1(
-            session->video_processor.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            session->video_processor.Get(),
+            output_nv12 ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                        : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     }
 
-    session->vp_width = width;
-    session->vp_height = height;
+    session->vp_src_width = src_width;
+    session->vp_src_height = src_height;
+    session->vp_dst_width = dst_width;
+    session->vp_dst_height = dst_height;
+    session->vp_output_nv12 = output_nv12;
     return true;
 }
 
-bool ConvertBgraToNv12Gpu(Session* session,
-                          ID3D11Device* device,
-                          ID3D11DeviceContext* context,
-                          ID3D11Texture2D* src_bgra,
-                          ID3D11Texture2D* dst_nv12,
-                          UINT dst_slice,
-                          uint32_t width,
-                          uint32_t height,
-                          std::string* error) {
-    if (!EnsureVideoProcessorForEncode(session, device, context, width, height, error)) {
+// GPU ici blit: BGRA kaynak dokuyu hedef (NV12 ya da BGRA) doku dilimine
+// donusturur ve gerekirse (src != dst) donanimli olarak olcekler.
+bool BlitBgraGpu(Session* session,
+                 ID3D11Device* device,
+                 ID3D11DeviceContext* context,
+                 ID3D11Texture2D* src_bgra,
+                 uint32_t src_width,
+                 uint32_t src_height,
+                 ID3D11Texture2D* dst,
+                 UINT dst_slice,
+                 uint32_t dst_width,
+                 uint32_t dst_height,
+                 bool dst_nv12,
+                 std::string* error) {
+    if (!EnsureVideoProcessorForEncode(session, device, context,
+                                       src_width, src_height,
+                                       dst_width, dst_height, dst_nv12, error)) {
         return false;
     }
 
@@ -881,10 +921,12 @@ bool ConvertBgraToNv12Gpu(Session* session,
         src_bgra, session->vp_enum.Get(), &in_desc, &input_view);
     if (FAILED(hr)) {
         // Yakalama dokusu dogrudan VP girisi olamiyorsa GPU ici uyumlu BGRA kopyasi kullan.
-        if (!session->vp_input_copy) {
+        if (!session->vp_input_copy || session->vp_copy_width != src_width ||
+            session->vp_copy_height != src_height) {
+            session->vp_input_copy.Reset();
             D3D11_TEXTURE2D_DESC td{};
-            td.Width = width;
-            td.Height = height;
+            td.Width = src_width;
+            td.Height = src_height;
             td.MipLevels = 1;
             td.ArraySize = 1;
             td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -896,6 +938,8 @@ bool ConvertBgraToNv12Gpu(Session* session,
                 *error = FormatHResult("CreateTexture2D(vp_input_copy)", hr);
                 return false;
             }
+            session->vp_copy_width = src_width;
+            session->vp_copy_height = src_height;
         }
         context->CopySubresourceRegion(session->vp_input_copy.Get(), 0, 0, 0, 0, src_bgra, 0, nullptr);
         hr = session->video_device->CreateVideoProcessorInputView(
@@ -911,7 +955,7 @@ bool ConvertBgraToNv12Gpu(Session* session,
     out_desc.Texture2D.MipSlice = 0;
     // Note: texture array dilimini hedeflemek icin TEXTURE2DARRAY kullan.
     D3D11_TEXTURE2D_DESC dst_desc{};
-    dst_nv12->GetDesc(&dst_desc);
+    dst->GetDesc(&dst_desc);
     if (dst_desc.ArraySize > 1) {
         out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
         out_desc.Texture2DArray.MipSlice = 0;
@@ -921,19 +965,21 @@ bool ConvertBgraToNv12Gpu(Session* session,
 
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> output_view;
     hr = session->video_device->CreateVideoProcessorOutputView(
-        dst_nv12, session->vp_enum.Get(), &out_desc, &output_view);
+        dst, session->vp_enum.Get(), &out_desc, &output_view);
     if (FAILED(hr)) {
-        *error = FormatHResult("CreateVideoProcessorOutputView(NV12)", hr);
+        *error = FormatHResult(dst_nv12 ? "CreateVideoProcessorOutputView(NV12)"
+                                        : "CreateVideoProcessorOutputView(BGRA)", hr);
         return false;
     }
 
-    RECT rect{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    RECT src_rect{0, 0, static_cast<LONG>(src_width), static_cast<LONG>(src_height)};
+    RECT dst_rect{0, 0, static_cast<LONG>(dst_width), static_cast<LONG>(dst_height)};
     session->video_context->VideoProcessorSetStreamSourceRect(
-        session->video_processor.Get(), 0, TRUE, &rect);
+        session->video_processor.Get(), 0, TRUE, &src_rect);
     session->video_context->VideoProcessorSetStreamDestRect(
-        session->video_processor.Get(), 0, TRUE, &rect);
+        session->video_processor.Get(), 0, TRUE, &dst_rect);
     session->video_context->VideoProcessorSetOutputTargetRect(
-        session->video_processor.Get(), TRUE, &rect);
+        session->video_processor.Get(), TRUE, &dst_rect);
 
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
@@ -942,7 +988,8 @@ bool ConvertBgraToNv12Gpu(Session* session,
     hr = session->video_context->VideoProcessorBlt(
         session->video_processor.Get(), output_view.Get(), 0, 1, &stream);
     if (FAILED(hr)) {
-        *error = FormatHResult("VideoProcessorBlt(BGRA->NV12)", hr);
+        *error = FormatHResult(dst_nv12 ? "VideoProcessorBlt(BGRA->NV12)"
+                                        : "VideoProcessorBlt(BGRA->BGRA)", hr);
         return false;
     }
     return true;
@@ -1345,11 +1392,8 @@ bool HardwareEncoder::EncodeTexture(ID3D11Texture2D* texture,
 
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
-        if (desc.Width != m.resolved.width || desc.Height != m.resolved.height) {
-            *error = "texture size " + std::to_string(desc.Width) + "x" +
-                     std::to_string(desc.Height) + " does not match encoder size " +
-                     std::to_string(m.resolved.width) + "x" +
-                     std::to_string(m.resolved.height);
+        if (desc.Width == 0 || desc.Height == 0) {
+            *error = "texture has zero size";
             return false;
         }
         if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
@@ -1380,9 +1424,21 @@ bool HardwareEncoder::EncodeTexture(ID3D11Texture2D* texture,
         const UINT dst_slice =
             static_cast<UINT>(reinterpret_cast<intptr_t>(m.session.frame->data[1]));
         if (m.session.use_nv12_pool) {
-            if (!ConvertBgraToNv12Gpu(&m.session, m.device.Get(), m.context.Get(),
-                                      texture, dst_texture, dst_slice,
-                                      m.resolved.width, m.resolved.height, error)) {
+            if (!BlitBgraGpu(&m.session, m.device.Get(), m.context.Get(),
+                             texture, desc.Width, desc.Height,
+                             dst_texture, dst_slice,
+                             m.resolved.width, m.resolved.height,
+                             true, error)) {
+                av_frame_unref(m.session.frame);
+                return false;
+            }
+        } else if (desc.Width != m.resolved.width || desc.Height != m.resolved.height) {
+            // BGRA havuz (NVENC lossless): hedef kucukse GPU VideoProcessor ile olcekle.
+            if (!BlitBgraGpu(&m.session, m.device.Get(), m.context.Get(),
+                             texture, desc.Width, desc.Height,
+                             dst_texture, dst_slice,
+                             m.resolved.width, m.resolved.height,
+                             false, error)) {
                 av_frame_unref(m.session.frame);
                 return false;
             }
