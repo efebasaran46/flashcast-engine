@@ -38,6 +38,7 @@ public final class StreamProtocol {
 
     public static final String MIME_H264 = "video/avc";
     public static final String MIME_HEVC = "video/hevc";
+    public static final String MIME_AAC = "audio/mp4a-latm";
 
     private StreamProtocol() {
     }
@@ -65,6 +66,21 @@ public final class StreamProtocol {
         return out.magic == PACKET_MAGIC
                 && out.totalPackets > 0
                 && out.packetIndex < out.totalPackets;
+    }
+
+    /**
+     * Gonderim icin 24 baytlik PacketHeader uretir (little-endian).
+     */
+    public static byte[] buildPacketHeader(long frameId, int packetIndex, int totalPackets,
+                                           int flags, long timestampUs) {
+        ByteBuffer buf = ByteBuffer.allocate(PACKET_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(PACKET_MAGIC);
+        buf.putInt((int) (frameId & 0xFFFFFFFFL));
+        buf.putShort((short) (packetIndex & 0xFFFF));
+        buf.putShort((short) (totalPackets & 0xFFFF));
+        buf.putInt(flags);
+        buf.putLong(timestampUs);
+        return buf.array();
     }
 
     public static int readMagicLe(byte[] data, int length) {

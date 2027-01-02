@@ -1,11 +1,18 @@
 package com.zerocopystream.receiver;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -13,12 +20,11 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.net.wifi.WifiInfo;
-import android.net.wifi.WifiManager;
-import android.text.InputType;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioGroup;
 import android.widget.TextView;
 
 import java.net.Inet4Address;
@@ -27,14 +33,18 @@ import java.util.Enumeration;
 import java.util.Locale;
 
 /**
- * Tam ekran SurfaceView uzerinde sifir gecikmeli UDP video izleyici.
- * - Telefon: Ekrana dokununca kose bilgi barini (HUD) goster/gizle.
- * - Android TV: Kumanda OK / DPAD_CENTER / MENU tuslariyla HUD goster/gizle.
+ * FlashCast ana ekrani.
+ * - Yayin Izle (Receiver): tam ekran SurfaceView uzerinde sifir gecikmeli UDP video izler.
+ * - Ekrani Yansit (Sender): MediaProjection + MediaCodec ile ekrani/sesi hedefe gonderir.
  */
-public final class MainActivity extends Activity implements SurfaceHolder.Callback, UdpStreamReceiver.StatsListener {
+public final class MainActivity extends Activity
+        implements SurfaceHolder.Callback, UdpStreamReceiver.StatsListener, ScreenCastService.Listener {
+
+    private static final int REQUEST_AUDIO_PERMISSION = 2001;
+    private static final int REQUEST_MEDIA_PROJECTION = 2002;
 
     private SurfaceView surfaceView;
-    private LinearLayout waitingPanel;
+    private View waitingPanel;
     private LinearLayout statsCapsule;
     private TextView connectionBadge;
     private TextView localIpText;
@@ -52,6 +62,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean activityStarted;
     private boolean streaming;
     private boolean statsVisible;
+
+    private LinearLayout modeBar;
+    private Button modeReceiverButton;
+    private Button modeSenderButton;
+    private View senderPanel;
+    private EditText senderIpInput;
+    private RadioGroup senderQualityGroup;
+    private CheckBox senderAudioCheck;
+    private Button senderToggleButton;
+    private TextView senderStatusText;
+    private boolean senderMode;
+    private boolean senderStreaming;
+    private boolean pendingStartAfterAudioPermission;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -73,6 +96,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         changePortButton = findViewById(R.id.change_port_button);
         refreshButton = findViewById(R.id.refresh_button);
 
+        modeBar = findViewById(R.id.mode_bar);
+        modeReceiverButton = findViewById(R.id.mode_receiver_button);
+        modeSenderButton = findViewById(R.id.mode_sender_button);
+        senderPanel = findViewById(R.id.sender_panel);
+        senderIpInput = findViewById(R.id.sender_ip_input);
+        senderQualityGroup = findViewById(R.id.sender_quality_group);
+        senderAudioCheck = findViewById(R.id.sender_audio_check);
+        senderToggleButton = findViewById(R.id.sender_toggle_button);
+        senderStatusText = findViewById(R.id.sender_status_text);
+
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnClickListener(view -> toggleStats());
         surfaceView.setOnKeyListener((view, keyCode, event) ->
@@ -80,26 +113,43 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && toggleStats());
         changePortButton.setOnClickListener(view -> showPortDialog());
         refreshButton.setOnClickListener(view -> refreshNetworkAddress());
+
+        modeReceiverButton.setOnClickListener(view -> setMode(false));
+        modeSenderButton.setOnClickListener(view -> setMode(true));
+        senderToggleButton.setOnClickListener(view -> onSenderToggleClicked());
+        updateModeButtons();
+        updateSenderControls();
         refreshNetworkAddress();
 
         String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
         receiver = new UdpStreamReceiver(listenPort, deviceName, this);
         statsCapsule.setVisibility(View.GONE);
+        senderPanel.setVisibility(View.GONE);
     }
 
     @Override
     protected void onStart() {
         super.onStart();
         activityStarted = true;
-        acquireKeepAliveLocks();
-        if (receiver != null) {
-            receiver.start();
+        ScreenCastService.setListener(this);
+        if (senderMode) {
+            senderStreaming = ScreenCastService.isStreaming();
+            updateSenderControls();
+            if (senderStreaming) {
+                senderStatusText.setText("Ekran yansitma aktif.");
+            }
+        } else {
+            acquireKeepAliveLocks();
+            if (receiver != null) {
+                receiver.start();
+            }
         }
     }
 
     @Override
     protected void onStop() {
         activityStarted = false;
+        ScreenCastService.setListener(null);
         if (receiver != null) {
             receiver.stop();
         }
@@ -117,7 +167,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (streaming && isHudKey(keyCode)) {
+        if (streaming && !senderMode && isHudKey(keyCode)) {
             toggleStats();
             return true;
         }
@@ -144,15 +194,235 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         streaming = active;
         connectionBadge.setText(active ? R.string.status_live : R.string.status_waiting);
         connectionBadge.setBackgroundResource(active ? R.drawable.status_live : R.drawable.status_waiting);
+        if (senderMode) {
+            if (!active) {
+                statsVisible = false;
+                statsCapsule.setVisibility(View.GONE);
+            }
+            return;
+        }
+        modeBar.setVisibility(active ? View.GONE : View.VISIBLE);
         if (active) {
             waitingPanel.animate().alpha(0f).setDuration(220).withEndAction(() -> {
-                if (streaming) waitingPanel.setVisibility(View.GONE);
+                if (streaming && !senderMode) waitingPanel.setVisibility(View.GONE);
             }).start();
         } else {
             waitingPanel.setVisibility(View.VISIBLE);
             waitingPanel.setAlpha(1f);
             statsVisible = false;
             statsCapsule.setVisibility(View.GONE);
+        }
+    }
+
+    private void setMode(boolean sender) {
+        if (senderMode == sender) {
+            updateModeButtons();
+            return;
+        }
+        senderMode = sender;
+        if (sender) {
+            if (receiver != null) {
+                receiver.stop();
+            }
+            releaseKeepAliveLocks();
+            setStreaming(false);
+            waitingPanel.setVisibility(View.GONE);
+            surfaceView.setVisibility(View.GONE);
+            statsCapsule.setVisibility(View.GONE);
+            senderPanel.setVisibility(View.VISIBLE);
+            modeBar.setVisibility(View.VISIBLE);
+            senderStreaming = ScreenCastService.isStreaming();
+            if (senderStreaming) {
+                senderStatusText.setText("Ekran yansitma aktif.");
+            } else {
+                senderStatusText.setText(R.string.sender_status_idle);
+            }
+            updateSenderControls();
+        } else {
+            if (senderStreaming || ScreenCastService.isStreaming()) {
+                stopService(new Intent(this, ScreenCastService.class));
+            }
+            senderStreaming = false;
+            senderPanel.setVisibility(View.GONE);
+            surfaceView.setVisibility(View.VISIBLE);
+            waitingPanel.setVisibility(View.VISIBLE);
+            waitingPanel.setAlpha(1f);
+            statsCapsule.setVisibility(View.GONE);
+            modeBar.setVisibility(View.VISIBLE);
+            updateSenderControls();
+            updateModeButtons();
+            if (activityStarted) {
+                acquireKeepAliveLocks();
+                if (receiver != null) {
+                    receiver.start();
+                }
+            }
+        }
+        updateModeButtons();
+    }
+
+    private void updateModeButtons() {
+        if (modeReceiverButton == null || modeSenderButton == null) {
+            return;
+        }
+        int lightText = 0xFFF0F6FC;
+        int darkText = 0xFF0D1117;
+        modeReceiverButton.setBackgroundResource(
+                senderMode ? R.drawable.action_button : R.drawable.primary_button);
+        modeReceiverButton.setTextColor(senderMode ? lightText : darkText);
+        modeSenderButton.setBackgroundResource(
+                senderMode ? R.drawable.primary_button : R.drawable.action_button);
+        modeSenderButton.setTextColor(senderMode ? darkText : lightText);
+    }
+
+    private void updateSenderControls() {
+        if (senderToggleButton == null) {
+            return;
+        }
+        boolean idle = !senderStreaming;
+        senderIpInput.setEnabled(idle);
+        for (int i = 0; i < senderQualityGroup.getChildCount(); i++) {
+            senderQualityGroup.getChildAt(i).setEnabled(idle);
+        }
+        senderAudioCheck.setEnabled(idle);
+        senderToggleButton.setText(senderStreaming ? R.string.sender_stop : R.string.sender_start);
+    }
+
+    private void onSenderToggleClicked() {
+        if (senderStreaming) {
+            senderStreaming = false;
+            updateSenderControls();
+            senderStatusText.setText(R.string.sender_stopping);
+            stopService(new Intent(this, ScreenCastService.class));
+            return;
+        }
+        String ip = senderIpInput.getText().toString().trim();
+        if (!isValidIpv4(ip)) {
+            senderStatusText.setText(R.string.sender_ip_invalid);
+            senderIpInput.requestFocus();
+            return;
+        }
+        if (senderAudioCheck.isChecked() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            senderAudioCheck.setChecked(false);
+            senderStatusText.setText(R.string.sender_audio_unsupported);
+        }
+        if (senderAudioCheck.isChecked()
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED) {
+            pendingStartAfterAudioPermission = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQUEST_AUDIO_PERMISSION);
+            return;
+        }
+        requestMediaProjection();
+    }
+
+    private void requestMediaProjection() {
+        MediaProjectionManager manager =
+                (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (manager == null) {
+            senderStatusText.setText(R.string.sender_permission_denied);
+            return;
+        }
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_MEDIA_PROJECTION);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_AUDIO_PERMISSION || !pendingStartAfterAudioPermission) {
+            return;
+        }
+        pendingStartAfterAudioPermission = false;
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (!granted) {
+            senderAudioCheck.setChecked(false);
+            senderStatusText.setText(R.string.sender_audio_denied);
+        }
+        requestMediaProjection();
+    }
+
+    @Override
+    public void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_MEDIA_PROJECTION) {
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null) {
+            senderStatusText.setText(R.string.sender_permission_denied);
+            return;
+        }
+        String ip = senderIpInput.getText().toString().trim();
+        if (!isValidIpv4(ip)) {
+            senderStatusText.setText(R.string.sender_ip_invalid);
+            return;
+        }
+        boolean fullHd = senderQualityGroup.getCheckedRadioButtonId() == R.id.sender_res_1080;
+        int width = fullHd ? 1920 : 1280;
+        int height = fullHd ? 1080 : 720;
+        int bitrate = fullHd ? 10_000_000 : 6_000_000;
+        boolean audio = senderAudioCheck.isChecked();
+
+        Intent serviceIntent = new Intent(this, ScreenCastService.class);
+        serviceIntent.setAction(ScreenCastService.ACTION_START);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_RESULT_CODE, resultCode);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_RESULT_DATA, data);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_IP, ip);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_PORT, StreamProtocol.DEFAULT_PORT);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_WIDTH, width);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_HEIGHT, height);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_BITRATE, bitrate);
+        serviceIntent.putExtra(ScreenCastService.EXTRA_AUDIO, audio);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent);
+        } else {
+            startService(serviceIntent);
+        }
+        senderStreaming = true;
+        updateSenderControls();
+        senderStatusText.setText(R.string.sender_starting);
+    }
+
+    private static boolean isValidIpv4(String text) {
+        if (text == null) {
+            return false;
+        }
+        String[] parts = text.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            try {
+                int value = Integer.parseInt(part);
+                if (value < 0 || value > 255) {
+                    return false;
+                }
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void onScreenCastState(boolean running, String message) {
+        senderStreaming = running;
+        if (message != null && !message.isEmpty()) {
+            senderStatusText.setText(message);
+        }
+        updateSenderControls();
+    }
+
+    @Override
+    public void onScreenCastStats(double fps, double mbps) {
+        if (senderMode && senderStreaming) {
+            senderStatusText.setText(String.format(Locale.US,
+                    "Yayında · %.1f FPS · %.2f Mbps", fps, mbps));
         }
     }
 
@@ -259,7 +529,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
         receiver = new UdpStreamReceiver(listenPort, deviceName, this);
         setStreaming(false);
-        if (activityStarted) receiver.start();
+        if (activityStarted && !senderMode) receiver.start();
     }
 
     @SuppressWarnings("deprecation")

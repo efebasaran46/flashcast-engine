@@ -18,4 +18,28 @@
     <string name="port_invalid">Port 1–65535 arasında olmalı.</string>
     <string name="apply">Uygula</string>
     <string name="cancel">İptal</string>
+
+    <!-- Mod seçimi -->
+    <string name="mode_receiver">Yayın İzle (Receiver)</string>
+    <string name="mode_sender">Ekranı Yansıt (Sender)</string>
+
+    <!-- Ekran yansıtma (sender) -->
+    <string name="sender_title">Ekranı Yansıt</string>
+    <string name="sender_subtitle">Bu cihazın ekranını ve sesini alıcıya canlı gönderin</string>
+    <string name="sender_target_ip">Hedef IP adresi</string>
+    <string name="sender_ip_hint">192.168.1.100</string>
+    <string name="sender_port_note">Port: 47810 (sabit)</string>
+    <string name="sender_quality">Kalite</string>
+    <string name="sender_720">720p · 6 Mbps</string>
+    <string name="sender_1080">1080p · 10 Mbps</string>
+    <string name="sender_audio">Sistem sesini aktar (Android 10+)</string>
+    <string name="sender_start">Yayını Başlat</string>
+    <string name="sender_stop">Yayını Durdur</string>
+    <string name="sender_status_idle">Hedef alıcının IP adresini girin ve yayını başlatın.</string>
+    <string name="sender_ip_invalid">Geçerli bir hedef IP adresi girin (örn. 192.168.1.25).</string>
+    <string name="sender_permission_denied">Ekran paylaşımı izni verilmedi.</string>
+    <string name="sender_audio_denied">Ses izni verilmedi; yalnızca video aktarılacak.</string>
+    <string name="sender_starting">Ekran paylaşımı başlatılıyor...</string>
+    <string name="sender_stopping">Yayın durduruluyor...</string>
+    <string name="sender_audio_unsupported">Sistem sesi aktarımı Android 10+ gerektirir.</string>
 </resources>
